@@ -1,5 +1,5 @@
 use larp::{Ctx, Fuel};
-use larp::{check, elf, emit_c, eval, sexpr, x64};
+use larp::{agent, check, elf, emit_c, eval, opt, sexpr, x64};
 use std::process::exit;
 
 fn fail(msg: String) -> ! {
@@ -10,7 +10,23 @@ fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c == '|' || c == '\n' { ' ' } else { c }).collect()
 }
 fn usage() -> ! {
-    fail("ERR|E000|-:0:0|usage|usage: larp parse|fmt|expand|eval|check|emit-c|build|run [flags] file".to_string());
+    fail("ERR|E000|-:0:0|usage|usage: larp parse|fmt|expand|eval|check|emit-c|build|run|spec|xray|ctx|patch [flags] file".to_string());
+}
+
+/// Exit status preserving signal deaths: normal exit code, else 128+signal
+/// (shell convention) so traps stay distinguishable through `larp run`.
+fn exit_status(st: &std::process::ExitStatus) -> i32 {
+    if let Some(c) = st.code() {
+        return c;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(s) = st.signal() {
+            return 128 + s;
+        }
+    }
+    1
 }
 
 struct Opts {
@@ -19,18 +35,25 @@ struct Opts {
     entry: Option<String>,
     emit_c_flag: bool,
     native: bool,
+    no_opt: bool,
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 3 {
+    if args.len() < 2 {
         usage();
     }
     let cmd = args[1].clone();
+    if matches!(cmd.as_str(), "spec" | "xray" | "ctx" | "patch") {
+        exit(agent::dispatch(&cmd, &args[2..]));
+    }
+    if args.len() < 3 {
+        usage();
+    }
     if !matches!(cmd.as_str(), "parse" | "fmt" | "expand" | "eval" | "check" | "emit-c" | "build" | "run") {
         usage();
     }
-    let mut opts = Opts { out: None, freestanding: false, entry: None, emit_c_flag: false, native: false };
+    let mut opts = Opts { out: None, freestanding: false, entry: None, emit_c_flag: false, native: false, no_opt: false };
     let mut path: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
@@ -61,6 +84,8 @@ fn main() {
                 opts.emit_c_flag = true;
             }
             "--native" => opts.native = true,
+            "--no-opt" => opts.no_opt = true,
+            "--opt" => opts.no_opt = false,
             _ if a.starts_with('-') => usage(),
             _ => {
                 if path.is_some() {
@@ -128,13 +153,16 @@ fn main() {
         }
         "build" => {
             let mut fuel = Fuel::default();
-            let module = match check::compile(&mut ctx, &forms, &mut fuel) {
+            let mut module = match check::compile(&mut ctx, &forms, &mut fuel) {
                 Ok(m) => m,
                 Err(e) => fail(e.line(&ctx)),
             };
             if opts.emit_c_flag {
                 print!("{}", emit_c::emit(&ctx, &module));
                 return;
+            }
+            if !opts.no_opt {
+                opt::optimize_module(&ctx, &mut module);
             }
             let entry = opts.entry.clone().unwrap_or_else(|| {
                 if opts.freestanding {
@@ -143,7 +171,7 @@ fn main() {
                     "main".to_string()
                 }
             });
-            let obj = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding) {
+            let (obj, _stats) = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding, !opts.no_opt) {
                 Ok(o) => o,
                 Err(e) => fail(e.line(&ctx)),
             };
@@ -160,13 +188,16 @@ fn main() {
         }
         "run" => {
             let mut fuel = Fuel::default();
-            let module = match check::compile(&mut ctx, &forms, &mut fuel) {
+            let mut module = match check::compile(&mut ctx, &forms, &mut fuel) {
                 Ok(m) => m,
                 Err(e) => fail(e.line(&ctx)),
             };
             if opts.native {
+                if !opts.no_opt {
+                    opt::optimize_module(&ctx, &mut module);
+                }
                 let entry = opts.entry.clone().unwrap_or_else(|| "main".to_string());
-                let obj = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding) {
+                let (obj, _stats) = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding, !opts.no_opt) {
                     Ok(o) => o,
                     Err(e) => fail(e.line(&ctx)),
                 };
@@ -187,7 +218,7 @@ fn main() {
                 match std::process::Command::new(&exe).status() {
                     Ok(st) => {
                         let _ = std::fs::remove_dir_all(&dir);
-                        exit(st.code().unwrap_or(1));
+                        exit(exit_status(&st));
                     }
                     Err(e) => fail(format!("ERR|E000|{}:0:0|run|{}", path, sanitize(&e.to_string()))),
                 }
@@ -220,7 +251,7 @@ fn main() {
             match std::process::Command::new(&exe).status() {
                 Ok(st) => {
                     let _ = std::fs::remove_dir_all(&dir);
-                    exit(st.code().unwrap_or(1));
+                    exit(exit_status(&st));
                 }
                 Err(e) => fail(format!("ERR|E000|{}:0:0|run|{}", path, sanitize(&e.to_string()))),
             }

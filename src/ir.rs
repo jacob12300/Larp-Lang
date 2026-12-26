@@ -3,7 +3,7 @@
 //! slots. Only basic const-fold and dead-code elimination (M3 adds more).
 use crate::{Ctx, SymId, TypeId};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct ValId(pub u32);
 pub const NO_VAL: ValId = ValId(u32::MAX);
 
@@ -149,7 +149,12 @@ impl Op {
         }
     }
     pub fn side_effect(&self) -> bool {
+        // Trapping ALU ops and bounds-checked loads must execute even
+        // when their result is dead, or optimizers that drop the use
+        // (folding, DCE) would silently remove the trap.
         matches!(self, Op::Store(..) | Op::IndexSt { .. } | Op::Call { .. } | Op::Trap | Op::Alloc { .. } | Op::Addr { .. })
+            || matches!(self, Op::Alu { op: AluOp::Add | AluOp::Sub | AluOp::Mul | AluOp::Div, .. })
+            || matches!(self, Op::IndexLd { len: Some(_), .. })
     }
 }
 

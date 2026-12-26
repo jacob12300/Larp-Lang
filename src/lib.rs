@@ -1,10 +1,12 @@
 //! LARP M0: `.lrp` reader + Stage-0 (W7-capability) evaluator + CLI.
 //! One flat-arena `Ctx`, `Copy` `u32` ids everywhere, zero dependencies.
+pub mod agent;
 pub mod check;
 pub mod elf;
 pub mod emit_c;
 pub mod eval;
 pub mod ir;
+pub mod opt;
 pub mod regalloc;
 pub mod sexpr;
 pub mod x64;

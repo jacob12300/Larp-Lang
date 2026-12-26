@@ -98,6 +98,10 @@ struct Interval {
     /// Live across a call instruction point: caller-saved registers
     /// would be clobbered, so only callee-saved GPRs may hold it.
     crosses_call: bool,
+    /// Live across an Alloc (internal stub call): the stub clobbers
+    /// caller-saved GPRs but preserves XMM registers, so only GPR
+    /// intervals are restricted.
+    crosses_alloc: bool,
 }
 
 fn rpo_order(f: &IrFn) -> Vec<usize> {
@@ -208,6 +212,7 @@ pub fn allocate(f: &IrFn, vc: &VarClass, set: &RegSet) -> AllocOut {
     let mut ins_point: Vec<Vec<u32>> = vec![Vec::new(); nblk];
     let mut pt_weight: Vec<u64> = Vec::new();
     let mut call_points: Vec<u32> = Vec::new();
+    let mut alloc_points: Vec<u32> = Vec::new();
     let mut p = 0u32;
     for b in &order {
         block_start[*b] = p;
@@ -216,6 +221,10 @@ pub fn allocate(f: &IrFn, vc: &VarClass, set: &RegSet) -> AllocOut {
             ins_point[*b].push(p);
             if matches!(ins.op, Op::Call { .. }) {
                 call_points.push(p);
+            }
+            if matches!(ins.op, Op::Alloc { .. } | Op::Slice { .. }) {
+                // Slice also calls the allocation stub (16-byte header).
+                alloc_points.push(p);
             }
             pt_weight.push(w);
             pt_weight.push(w);
@@ -422,7 +431,7 @@ pub fn allocate(f: &IrFn, vc: &VarClass, set: &RegSet) -> AllocOut {
         let (s, e) = (starts[v], ends[v]);
         if s == u32::MAX {
             // Never defined nor used (dead unit temp): park at point 0..0.
-            intervals.push(Interval { var: v as u32, start: 0, end: 0, weight: 1, hint: None, crosses_call: false });
+            intervals.push(Interval { var: v as u32, start: 0, end: 0, weight: 1, hint: None, crosses_call: false, crosses_alloc: false });
             continue;
         }
         let mut w: u64 = 0;
@@ -438,12 +447,13 @@ pub fn allocate(f: &IrFn, vc: &VarClass, set: &RegSet) -> AllocOut {
             None
         };
         let crosses_call = call_points.iter().any(|&cp| s < cp && cp < e);
-        intervals.push(Interval { var: v as u32, start: s, end: e, weight: w, hint, crosses_call });
+        let crosses_alloc = alloc_points.iter().any(|&cp| s < cp && cp < e);
+        intervals.push(Interval { var: v as u32, start: s, end: e, weight: w, hint, crosses_call, crosses_alloc });
     }
     intervals.sort_by_key(|i| (i.start, i.var));
 
     let mut spill_count: u32 = 0;
-    let mut scan = |ivs: &mut Vec<Interval>, pool: &[u8], callee_pool: &[u8], mk: &dyn Fn(u8) -> Loc| {
+    let mut scan = |ivs: &mut Vec<Interval>, pool: &[u8], callee_pool: &[u8], alloc_restricts: bool, mk: &dyn Fn(u8) -> Loc| {
         // free stack: callee-saved at bottom so caller-saved pops first.
         let mut free: Vec<u8> = Vec::new();
         for r in pool.iter().rev() {
@@ -483,7 +493,7 @@ pub fn allocate(f: &IrFn, vc: &VarClass, set: &RegSet) -> AllocOut {
                     }
                 }
             }
-            let crosses = ivs[ci].crosses_call;
+            let crosses = ivs[ci].crosses_call || (alloc_restricts && ivs[ci].crosses_alloc);
             // A call-crossing interval may only take a callee-saved reg;
             // pref is dropped unless it names one.
             if crosses {
@@ -573,8 +583,8 @@ pub fn allocate(f: &IrFn, vc: &VarClass, set: &RegSet) -> AllocOut {
             gpr_ivs.push(iv);
         }
     }
-    scan(&mut gpr_ivs, &set.gpr, &set.callee_gpr, &|r| Loc::Gpr(r));
-    scan(&mut xmm_ivs, &set.xmm, &[], &|r| Loc::Xmm(r));
+    scan(&mut gpr_ivs, &set.gpr, &set.callee_gpr, true, &|r| Loc::Gpr(r));
+    scan(&mut xmm_ivs, &set.xmm, &[], false, &|r| Loc::Xmm(r));
 
     let mut callee_saved: Vec<u8> = Vec::new();
     for r in &set.callee_gpr {

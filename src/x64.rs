@@ -17,6 +17,26 @@ pub struct CompileOpts {
     pub entry: Option<String>,
 }
 
+/// Per-function metrics collected during native compilation (for `xray`).
+#[derive(Clone, Debug, Default)]
+pub struct FnStats {
+    pub insns: usize,
+    pub bytes: usize,
+    pub stk_bytes: i32,
+    pub spills: u32,
+    pub calls: usize,
+    pub traps: usize,
+    pub simd_loops: usize,
+}
+
+/// Whole-program compile statistics.
+#[derive(Clone, Debug, Default)]
+pub struct CompileStats {
+    /// Indexed by module entry index (0 for unreachable fns).
+    pub per_fn: Vec<FnStats>,
+    pub rodata_bytes: usize,
+}
+
 // ---------------------------------------------------------------------------
 // Encoder
 // ---------------------------------------------------------------------------
@@ -803,6 +823,10 @@ struct FnGen<'a> {
     sret_disp: i32,
     callee_saved: Vec<u8>,
     uses_alloc: bool,
+    allow_simd: bool,
+    spills: u32,
+    simd_loops: u32,
+    frame_bytes: i32,
 }
 
 impl<'a> FnGen<'a> {
@@ -995,9 +1019,9 @@ impl<'a> FnGen<'a> {
             Loc::Xmm(r) => {
                 if r != src {
                     if bits == 32 {
-                        sse_op(self.enc, 0xF3, 0x11, r, &Mem::Reg(src), false);
+                        sse_op(self.enc, 0xF3, 0x11, src, &Mem::Reg(r), false);
                     } else {
-                        sse_op(self.enc, 0xF2, 0x11, r, &Mem::Reg(src), false);
+                        sse_op(self.enc, 0xF2, 0x11, src, &Mem::Reg(r), false);
                     }
                 }
             }
@@ -1014,7 +1038,7 @@ impl<'a> FnGen<'a> {
             Loc::Xmm(r) => {
                 if r != src {
                     let pre = if bits == 32 { 0xF3 } else { 0xF2 };
-                    sse_op(self.enc, pre, 0x11, r, &Mem::Reg(src), false);
+                    sse_op(self.enc, pre, 0x11, src, &Mem::Reg(r), false);
                 }
             }
             _ => {
@@ -1342,12 +1366,23 @@ impl<'a> FnGen<'a> {
     fn gen(&mut self) {
         let vc = self.classify();
         let out = allocate(self.ir, &vc, &self.set);
+        self.spills = out.spill_count;
         self.locs = out.locs;
         self.callee_saved = out.callee_saved.clone();
+        let simd_plans = if self.allow_simd {
+            detect_simd(self.ctx, self.ir)
+        } else {
+            std::collections::HashMap::new()
+        };
         let nvars = self.nslots + self.ir.vals.len();
-        // Frame layout (distances below rbp, growing downward).
+        // Frame layout (distances below rbp, growing downward). The
+        // callee-saved register pushes occupy the first
+        // 8*callee_saved.len() bytes below rbp; variable homes and the
+        // argument save areas must start BELOW that region, otherwise
+        // home writes corrupt the saved registers.
+        let saved_bytes = 8 * self.callee_saved.len() as i32;
         self.homes = vec![0; nvars];
-        let mut acc: i32 = 0;
+        let mut acc: i32 = saved_bytes;
         for v in 0..nvars {
             let ty = self.var_ty(v);
             let inline_fixed = v < self.nslots
@@ -1381,9 +1416,14 @@ impl<'a> FnGen<'a> {
         }
         self.total_below = align_up(area_end + sret_size + max_out, 16);
         self.sub_amt = self.total_below - 8 * self.callee_saved.len() as i32;
+        self.frame_bytes = self.total_below + 8;
         self.prologue();
         for bi in 0..self.ir.blocks.len() {
             self.enc.mark(&format!("__fn{}_b{}", self.fidx, bi));
+            if let Some(plan) = simd_plans.get(&bi) {
+                self.simd_loops += 1;
+                self.gen_simd_entry(plan);
+            }
             let ops: Vec<Ins> = self.ir.blocks[bi].ops.clone();
             for ins in &ops {
                 self.gen_ins(ins);
@@ -2033,9 +2073,12 @@ impl<'a> FnGen<'a> {
         } else {
             let d = self.res_work_gpr(r);
             let cs = if d == S1 { S2 } else { S1 };
-            self.load_gpr(self.val_var(a), d);
+            // Load the condition into the scratch register FIRST: it may
+            // share d's register, and loading `a` into d would clobber it.
+            // (cs is a scratch reg, so it never holds a live operand.)
             self.load_gpr(self.val_var(c), cs);
             test_rr(self.enc, cs, cs);
+            self.load_gpr(self.val_var(a), d);
             self.enc.jcc(CC_NE, &skip);
             self.load_gpr(self.val_var(b), d);
             self.enc.mark(&skip);
@@ -2966,6 +3009,587 @@ impl<'a> FnGen<'a> {
 }
 
 // ---------------------------------------------------------------------------
+// SSE2 vectorization of unit-stride float SoA `for` loops (M3)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum VExpr {
+    Field { slot: u32, col: usize },
+    Scalar { slot: u32 },
+    InvSlot(u32),
+    InvVal(ValId),
+    ConstF(f64),
+    Alu { op: AluOp, l: Box<VExpr>, r: Box<VExpr> },
+}
+
+#[derive(Clone)]
+struct VGroup {
+    dest_slot: u32,
+    dest_col: usize,
+    expr: VExpr,
+}
+
+#[derive(Clone)]
+struct SimdPlan {
+    ivar_slot: u32,
+    bound: ValId,
+    lanes: u32,
+    bits: u32,
+    end_block: usize,
+    groups: Vec<VGroup>,
+}
+
+fn detect_simd(ctx: &Ctx, ir: &IrFn) -> std::collections::HashMap<usize, SimdPlan> {
+    let mut out: std::collections::HashMap<usize, SimdPlan> = std::collections::HashMap::new();
+    // def[v] = (block, op index)
+    let mut def: Vec<Option<(usize, usize)>> = vec![None; ir.vals.len()];
+    for (bi, b) in ir.blocks.iter().enumerate() {
+        for (ii, ins) in b.ops.iter().enumerate() {
+            if let Some(r) = ins.res {
+                if (r.0 as usize) < def.len() {
+                    def[r.0 as usize] = Some((bi, ii));
+                }
+            }
+        }
+    }
+    let defop = |v: ValId| -> Option<&Op> {
+        def.get(v.0 as usize).copied().flatten().map(|(b, i)| &ir.blocks[b].ops[i].op)
+    };
+    let defblock = |v: ValId| -> Option<usize> { def.get(v.0 as usize).copied().flatten().map(|(b, _)| b) };
+    let load_slot_of = |v: ValId| -> Option<u32> {
+        match defop(v) {
+            Some(Op::Load(s)) => Some(*s),
+            _ => None,
+        }
+    };
+    let mut pr: Vec<Vec<usize>> = vec![Vec::new(); ir.blocks.len()];
+    for b in 0..ir.blocks.len() {
+        for s in succs_of(ir, b) {
+            if s < pr.len() {
+                pr[s].push(b);
+            }
+        }
+    }
+    for (h, hb) in ir.blocks.iter().enumerate() {
+        let Some(Term::Br { cond, t: body, f: end }) = &hb.term else { continue };
+        let (body, end) = (*body, *end);
+        if body >= ir.blocks.len() || pr[body].len() != 1 || pr[body][0] != h {
+            continue;
+        }
+        // Header: cmp(lt, Load(ivar), bound)
+        let Some(Op::Cmp { op: CmpOp::Lt, a: ca, b: bound }) = defop(*cond) else { continue };
+        let (ca, bound) = (*ca, *bound);
+        let Some(ivar_slot) = load_slot_of(ca) else { continue };
+        // Body must jump back to header.
+        if !matches!(&ir.blocks[body].term, Some(Term::Jmp(t)) if *t == h) {
+            continue;
+        }
+        let Some(plan) = plan_body(ctx, ir, body, h, end, ivar_slot, bound, &defop, &defblock, &load_slot_of) else {
+            continue;
+        };
+        out.insert(body, plan);
+    }
+    out
+}
+
+fn succs_of(ir: &IrFn, b: usize) -> Vec<usize> {
+    match &ir.blocks[b].term {
+        Some(Term::Jmp(x)) => vec![*x],
+        Some(Term::Br { t, f, .. }) => vec![*t, *f],
+        _ => Vec::new(),
+    }
+}
+
+fn plan_body<'x>(
+    ctx: &Ctx,
+    ir: &IrFn,
+    body: usize,
+    _header: usize,
+    end: usize,
+    ivar_slot: u32,
+    bound: ValId,
+    defop: &dyn Fn(ValId) -> Option<&'x Op>,
+    defblock: &dyn Fn(ValId) -> Option<usize>,
+    load_slot_of: &dyn Fn(ValId) -> Option<u32>,
+) -> Option<SimdPlan> {
+    let ops = &ir.blocks[body].ops;
+    let is_tmp_slot = |s: u32| -> bool {
+        ir.slots
+            .get(s as usize)
+            .map_or(false, |sl| ctx.sym_name(sl.name).starts_with("_tmp"))
+    };
+    // Find the increment: Store(ivar, AddW(Load(ivar), ConstI(1))).
+    let mut incr_idx: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut found_incr = false;
+    for (ii, ins) in ops.iter().enumerate() {
+        let Op::Store(s, v) = &ins.op else { continue };
+        if *s != ivar_slot {
+            continue;
+        }
+        let Some(Op::Alu { op: AluOp::AddW, a, b }) = defop(*v) else { continue };
+        let (a, b, v) = (*a, *b, *v);
+        if load_slot_of(a) != Some(ivar_slot) {
+            continue;
+        }
+        let one_ok = matches!(defop(b), Some(Op::ConstI(1)));
+        if !one_ok {
+            continue;
+        }
+        // Mark store/add/load/const instruction indices.
+        for (bj, i2) in ops.iter().enumerate() {
+            let _ = bj;
+            let _ = i2;
+        }
+        let mark_res = |r: ValId, incr: &mut std::collections::HashSet<usize>| {
+            for (i3, ins3) in ops.iter().enumerate() {
+                if ins3.res == Some(r) {
+                    incr.insert(i3);
+                }
+            }
+        };
+        mark_res(v, &mut incr_idx);
+        mark_res(a, &mut incr_idx);
+        mark_res(b, &mut incr_idx);
+        incr_idx.insert(ii);
+        found_incr = true;
+    }
+    if !found_incr {
+        return None;
+    }
+    // Tmp-slot relays: slot -> stored value (single store, tmp slots only).
+    let mut relay: std::collections::HashMap<u32, ValId> = std::collections::HashMap::new();
+    let mut relay_bad: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut stored_var_slots: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for (ii, ins) in ops.iter().enumerate() {
+        if incr_idx.contains(&ii) {
+            continue;
+        }
+        if let Op::Store(s, v) = &ins.op {
+            if is_tmp_slot(*s) {
+                if relay.contains_key(s) {
+                    relay_bad.insert(*s);
+                } else {
+                    relay.insert(*s, *v);
+                }
+            } else {
+                stored_var_slots.insert(*s);
+            }
+        }
+    }
+    let resolve = |mut v: ValId| -> ValId {
+        for _ in 0..8 {
+            match defop(v) {
+                Some(Op::Load(s)) if *s != ivar_slot && !relay_bad.contains(s) => {
+                    match relay.get(s) {
+                        Some(x) => v = *x,
+                        None => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+        v
+    };
+    let is_idx = |v: ValId| -> bool { load_slot_of(resolve(v)) == Some(ivar_slot) || load_slot_of(v) == Some(ivar_slot) };
+    // elem_loads[res] = base val (Load of SoA slot)
+    let mut elem_loads: std::collections::HashMap<ValId, ValId> = std::collections::HashMap::new();
+    let mut field_obj_used: std::collections::HashSet<ValId> = std::collections::HashSet::new();
+    let mut fieldst_obj_used: std::collections::HashSet<ValId> = std::collections::HashSet::new();
+    let mut field_loads: std::collections::HashMap<ValId, (ValId, u32, usize)> = std::collections::HashMap::new();
+    let mut alu_defs: std::collections::HashMap<ValId, (AluOp, ValId, ValId)> = std::collections::HashMap::new();
+    let mut chains: std::collections::HashMap<ValId, (ValId, Vec<(u32, ValId)>)> = std::collections::HashMap::new();
+    let mut groups_raw: Vec<(ValId, Vec<(u32, ValId)>)> = Vec::new(); // (dest base val, [(field|u32::MAX, exprval)])
+    let mut leaf_bits: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let soa_of_base = |base: ValId| -> Option<(usize, TypeId, bool)> {
+        // returns (col count not needed) elem ty + tight via base val type
+        let bty = ir.vals.get(base.0 as usize).copied()?;
+        match &ctx.types[bty.0 as usize] {
+            TypeInfo::Soa { elem, tight, .. } => Some((0, *elem, *tight)),
+            _ => None,
+        }
+    };
+    for (ii, ins) in ops.iter().enumerate() {
+        if incr_idx.contains(&ii) {
+            continue;
+        }
+        match &ins.op {
+            Op::Load(_) | Op::ConstI(_) | Op::ConstF(_) | Op::ConstBool(_) => {}
+            Op::Store(s, _) => {
+                if !is_tmp_slot(*s) {
+                    return None; // stray local store (accumulator etc.)
+                }
+            }
+            Op::IndexLd { base, idx, len } => {
+                if len.is_some() || !is_idx(*idx) {
+                    return None;
+                }
+                let base_r = resolve(*base);
+                let slot = load_slot_of(base_r)?;
+                let _ = slot;
+                let (_, elem, tight) = soa_of_base(base_r)?;
+                let _ = tight;
+                let r = ins.res?;
+                let rty = ir.vals[r.0 as usize];
+                if scalar_of(ctx, rty).map_or(false, |s| s.float) {
+                    leaf_bits.insert(scalar_of(ctx, rty).unwrap().bits);
+                } else if struct_info(ctx, elem).is_none() {
+                    return None;
+                }
+                elem_loads.insert(r, base_r);
+            }
+            Op::FieldLd { obj, field } => {
+                let obj_r = resolve(*obj);
+                field_obj_used.insert(obj_r);
+                let base = *elem_loads.get(&obj_r)?;
+                let bty = ir.vals[base.0 as usize];
+                let (elem, tight) = match &ctx.types[bty.0 as usize] {
+                    TypeInfo::Soa { elem, tight, .. } => (*elem, *tight),
+                    _ => return None,
+                };
+                let st = struct_info(ctx, elem)?.clone();
+                let f = st.fields.get(*field as usize)?.clone();
+                if f.pad {
+                    return None;
+                }
+                let si = scalar_of(ctx, f.ty)?;
+                if !si.float {
+                    return None;
+                }
+                let col = st.fields.iter().filter(|x| !x.pad).position(|x| x.name == f.name)?;
+                // verify float column kind
+                let cols = soa_columns(ctx, elem, tight);
+                match cols.get(col) {
+                    Some(ColKind::F32) if si.bits == 32 => {}
+                    Some(ColKind::F64) if si.bits == 64 => {}
+                    _ => return None,
+                }
+                leaf_bits.insert(si.bits);
+                field_loads.insert(ins.res?, (base, *field, col));
+            }
+            Op::Alu { op, a, b } => {
+                let r = ins.res?;
+                let rty = ir.vals[r.0 as usize];
+                let si = scalar_of(ctx, rty)?;
+                if !si.float || !matches!(op, AluOp::Add | AluOp::Sub | AluOp::Mul) {
+                    return None;
+                }
+                leaf_bits.insert(si.bits);
+                alu_defs.insert(r, (*op, resolve(*a), resolve(*b)));
+            }
+            Op::FieldSt { obj, field, val } => {
+                let obj_r = resolve(*obj);
+                fieldst_obj_used.insert(obj_r);
+                let (root_base, mut fields) = if let Some(b) = elem_loads.get(&obj_r) {
+                    (*b, Vec::new())
+                } else if let Some((b, fs)) = chains.get(&obj_r) {
+                    (*b, fs.clone())
+                } else {
+                    return None;
+                };
+                fields.push((*field, resolve(*val)));
+                chains.insert(ins.res?, (root_base, fields));
+            }
+            Op::IndexSt { base, idx, len, val } => {
+                if len.is_some() || !is_idx(*idx) {
+                    return None;
+                }
+                let base_r = resolve(*base);
+                let dest_slot = load_slot_of(base_r)?;
+                let val_r = resolve(*val);
+                if let Some((root_base, fields)) = chains.get(&val_r).cloned() {
+                    if load_slot_of(root_base) != Some(dest_slot) {
+                        return None;
+                    }
+                    groups_raw.push((base_r, fields));
+                } else {
+                    // scalar SoA element store
+                    let (_, elem, tight) = soa_of_base(base_r)?;
+                    let si = scalar_of(ctx, elem)?;
+                    if !si.float {
+                        return None;
+                    }
+                    let cols = soa_columns(ctx, elem, tight);
+                    if !matches!(cols.first(), Some(ColKind::F32) | Some(ColKind::F64)) {
+                        return None;
+                    }
+                    leaf_bits.insert(si.bits);
+                    groups_raw.push((base_r, vec![(u32::MAX, val_r)]));
+                }
+            }
+            _ => return None,
+        }
+    }
+    if leaf_bits.len() != 1 {
+        return None;
+    }
+    let bits = *leaf_bits.iter().next().unwrap();
+    if bits != 32 && bits != 64 {
+        return None;
+    }
+    // Build expressions.
+    let mut used_alu: std::collections::HashSet<ValId> = std::collections::HashSet::new();
+    let mut used_field: std::collections::HashSet<ValId> = std::collections::HashSet::new();
+    let mut used_scalar: std::collections::HashSet<ValId> = std::collections::HashSet::new();
+    let mut used_roots: std::collections::HashSet<ValId> = std::collections::HashSet::new();
+    fn expr_of<'x>(
+        ctx: &Ctx,
+        ir: &IrFn,
+        body: usize,
+        ivar_slot: u32,
+        bits: u32,
+        v0: ValId,
+        defop: &dyn Fn(ValId) -> Option<&'x Op>,
+        defblock: &dyn Fn(ValId) -> Option<usize>,
+        load_slot_of: &dyn Fn(ValId) -> Option<u32>,
+        field_loads: &std::collections::HashMap<ValId, (ValId, u32, usize)>,
+        elem_loads: &std::collections::HashMap<ValId, ValId>,
+        alu_defs: &std::collections::HashMap<ValId, (AluOp, ValId, ValId)>,
+        stored_var_slots: &std::collections::HashSet<u32>,
+        used_alu: &mut std::collections::HashSet<ValId>,
+        used_field: &mut std::collections::HashSet<ValId>,
+        used_scalar: &mut std::collections::HashSet<ValId>,
+        depth: u32,
+    ) -> Option<VExpr> {
+        if depth > 16 {
+            return None;
+        }
+        let v = v0;
+        if let Some((base, _f, col)) = field_loads.get(&v) {
+            used_field.insert(v);
+            let slot = load_slot_of(*base)?;
+            return Some(VExpr::Field { slot, col: *col });
+        }
+        if elem_loads.contains_key(&v) {
+            // Scalar float element load.
+            let rty = ir.vals[v.0 as usize];
+            if scalar_of(ctx, rty).map_or(false, |s| s.float && s.bits == bits) {
+                used_scalar.insert(v);
+                let slot = load_slot_of(elem_loads[&v])?;
+                return Some(VExpr::Scalar { slot });
+            }
+            return None;
+        }
+        if let Some((op, a, b)) = alu_defs.get(&v).cloned() {
+            used_alu.insert(v);
+            let l = expr_of(ctx, ir, body, ivar_slot, bits, a, defop, defblock, load_slot_of, field_loads, elem_loads, alu_defs, stored_var_slots, used_alu, used_field, used_scalar, depth + 1)?;
+            let r = expr_of(ctx, ir, body, ivar_slot, bits, b, defop, defblock, load_slot_of, field_loads, elem_loads, alu_defs, stored_var_slots, used_alu, used_field, used_scalar, depth + 1)?;
+            return Some(VExpr::Alu { op, l: Box::new(l), r: Box::new(r) });
+        }
+        match defop(v)? {
+            Op::ConstF(f) => Some(VExpr::ConstF(*f)),
+            Op::ConstI(x) if (*x == 0 || x.abs() < (1i64 << 53)) && scalar_of(ctx, ir.vals[v.0 as usize]).map_or(false, |s| s.float) => {
+                Some(VExpr::ConstF(*x as f64))
+            }
+            Op::Load(s) => {
+                if *s == ivar_slot || stored_var_slots.contains(s) {
+                    return None;
+                }
+                Some(VExpr::InvSlot(*s))
+            }
+            Op::Copy(a) => expr_of(ctx, ir, body, ivar_slot, bits, *a, defop, defblock, load_slot_of, field_loads, elem_loads, alu_defs, stored_var_slots, used_alu, used_field, used_scalar, depth + 1),
+            _ => {
+                if defblock(v).map_or(false, |b| b != body) {
+                    Some(VExpr::InvVal(v))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+    let mut groups: Vec<VGroup> = Vec::new();
+    let mut dest_seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+    for (dest_base, fields) in &groups_raw {
+        let dest_slot = load_slot_of(resolve(*dest_base))?;
+        // Dedup fields, last wins.
+        let mut dedup: Vec<(u32, ValId)> = Vec::new();
+        for (f, v) in fields {
+            if let Some(e) = dedup.iter_mut().find(|(x, _)| x == f) {
+                e.1 = *v;
+            } else {
+                dedup.push((*f, *v));
+            }
+        }
+        for (field, exprval) in dedup {
+            if !dest_seen.insert((dest_slot, field)) {
+                return None;
+            }
+            let col = if field == u32::MAX {
+                0
+            } else {
+                let bty = ir.vals[dest_base.0 as usize];
+                let elem = match &ctx.types[bty.0 as usize] {
+                    TypeInfo::Soa { elem, .. } => *elem,
+                    _ => return None,
+                };
+                let st = struct_info(ctx, elem)?;
+                let f = st.fields.get(field as usize)?;
+                st.fields.iter().filter(|x| !x.pad).position(|x| x.name == f.name)?
+            };
+            let e = expr_of(ctx, ir, body, ivar_slot, bits, exprval, defop, defblock, load_slot_of, &field_loads, &elem_loads, &alu_defs, &stored_var_slots, &mut used_alu, &mut used_field, &mut used_scalar, 0)?;
+            groups.push(VGroup { dest_slot, dest_col: col, expr: e });
+        }
+        // Mark chain roots: find chains whose root matches any of these dest stores.
+        for (cres, (root, _)) in &chains {
+            let _ = cres;
+            used_roots.insert(*root);
+        }
+        let _ = used_roots;
+    }
+    // Completeness: every alu/field/scalar load must be consumed.
+    if used_alu.len() != alu_defs.len() || used_field.len() != field_loads.len() {
+        return None;
+    }
+    for (r, _) in &elem_loads {
+        let rty = ir.vals[r.0 as usize];
+        if scalar_of(ctx, rty).map_or(false, |s| s.float) {
+            if !used_scalar.contains(r) {
+                return None;
+            }
+        } else if !field_obj_used.contains(r) && !fieldst_obj_used.contains(r) {
+            // Struct element load consumed by neither a field read nor a
+            // field-store relay: the plan would drop a live IndexLd.
+            return None;
+        }
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    Some(SimdPlan {
+        ivar_slot,
+        bound,
+        lanes: 128 / bits,
+        bits,
+        end_block: end,
+        groups,
+    })
+}
+
+impl<'a> FnGen<'a> {
+    fn simd_colptr(&mut self, slot: u32, col: usize) {
+        // Base is a slot (loaded fresh here): body-local Load results
+        // would be uninitialized on vector-loop entry.
+        self.load_gpr(self.slot_var(slot), S1);
+        mov_r_m(self.enc, S2, &Mem::Off(S1, (8 + 8 * col) as i32));
+    }
+
+    fn simd_load_packed(&mut self, dst: u8, slot: u32, col: usize, bits: u32, ivar_slot: u32) {
+        self.simd_colptr(slot, col);
+        push_r(self.enc, RCX);
+        self.load_gpr(self.slot_var(ivar_slot), RCX);
+        let m = Mem::Idx { base: S2, index: RCX, scale: (bits / 8) as u8, disp: 0 };
+        if bits == 32 {
+            sse_op(self.enc, 0, 0x10, dst, &m, false); // movups (packed)
+        } else {
+            sse_op(self.enc, 0x66, 0x10, dst, &m, false); // movupd
+        }
+        pop_r(self.enc, RCX);
+    }
+
+    fn simd_store_packed(&mut self, src: u8, slot: u32, col: usize, bits: u32, ivar_slot: u32) {
+        self.simd_colptr(slot, col);
+        push_r(self.enc, RCX);
+        self.load_gpr(self.slot_var(ivar_slot), RCX);
+        let m = Mem::Idx { base: S2, index: RCX, scale: (bits / 8) as u8, disp: 0 };
+        if bits == 32 {
+            sse_op(self.enc, 0, 0x11, src, &m, false); // movups
+        } else {
+            sse_op(self.enc, 0x66, 0x11, src, &m, false); // movupd
+        }
+        pop_r(self.enc, RCX);
+    }
+
+    fn simd_broadcast(&mut self, dst: u8, bits: u32) {
+        if bits == 32 {
+            sse_op(self.enc, 0, 0xC6, dst, &Mem::Reg(dst), false); // shufps (no prefix form)
+            self.enc.e1(0); // shufps imm8 = 0
+        } else {
+            sse_op(self.enc, 0x66, 0x14, dst, &Mem::Reg(dst), false); // unpcklpd
+        }
+    }
+
+    fn simd_expr(&mut self, e: &VExpr, dst: u8, tmp: u8, plan: &SimdPlan) {
+        match e {
+            VExpr::Field { slot, col } => {
+                self.simd_load_packed(dst, *slot, *col, plan.bits, plan.ivar_slot);
+            }
+            VExpr::Scalar { slot } => {
+                self.simd_load_packed(dst, *slot, 0, plan.bits, plan.ivar_slot);
+            }
+            VExpr::InvSlot(s) => {
+                self.load_xmm(self.slot_var(*s), dst);
+                self.simd_broadcast(dst, plan.bits);
+            }
+            VExpr::InvVal(v) => {
+                self.load_xmm(self.val_var(*v), dst);
+                self.simd_broadcast(dst, plan.bits);
+            }
+            VExpr::ConstF(f) => {
+                if plan.bits == 32 {
+                    mov_r_imm32z(self.enc, S1, (*f as f32).to_bits());
+                    movd_xmm_r32(self.enc, dst, S1);
+                } else {
+                    mov_r_imm64(self.enc, S1, f.to_bits());
+                    movq_xmm_r(self.enc, dst, S1);
+                }
+                self.simd_broadcast(dst, plan.bits);
+            }
+            VExpr::Alu { op, l, r } => {
+                self.simd_expr(l, dst, tmp, plan);
+                let (pre, opc) = match op {
+                    AluOp::Add => (if plan.bits == 32 { 0 } else { 0x66 }, 0x58),
+                    AluOp::Sub => (if plan.bits == 32 { 0 } else { 0x66 }, 0x5C),
+                    AluOp::Mul => (if plan.bits == 32 { 0 } else { 0x66 }, 0x59),
+                    _ => unreachable!(),
+                };
+                if matches!(**r, VExpr::Alu { .. }) {
+                    sub_rsp(self.enc, 16);
+                    sse_op(self.enc, pre, 0x11, dst, &Mem::Off(RSP, 0), false);
+                    self.simd_expr(r, tmp, dst, plan);
+                    sse_op(self.enc, pre, 0x10, dst, &Mem::Off(RSP, 0), false);
+                    add_rsp(self.enc, 16);
+                } else {
+                    self.simd_expr(r, tmp, dst, plan);
+                }
+                sse_op(self.enc, pre, opc, dst, &Mem::Reg(tmp), false);
+            }
+        }
+    }
+
+    fn gen_simd_entry(&mut self, plan: &SimdPlan) {
+        let top = self.enc.fresh_label();
+        let tail = self.enc.fresh_label();
+        let end_label = format!("__fn{}_b{}", self.fidx, plan.end_block);
+        let iv = self.slot_var(plan.ivar_slot);
+        // Vector loop condition: ivar + lanes <= bound (unsigned).
+        self.enc.mark(&top);
+        self.load_gpr(self.val_var(plan.bound), S1);
+        push_r(self.enc, RCX);
+        self.load_gpr(iv, RCX);
+        alu_r_imm8(self.enc, 0, RCX, plan.lanes as i8);
+        cmp_rr(self.enc, RCX, S1);
+        pop_r(self.enc, RCX);
+        self.enc.jcc(CC_A, &tail);
+        for g in &plan.groups.clone() {
+            self.simd_expr(&g.expr, 14, 15, plan);
+            self.simd_store_packed(14, g.dest_slot, g.dest_col, plan.bits, plan.ivar_slot);
+        }
+        self.load_gpr(iv, S1);
+        alu_r_imm8(self.enc, 0, S1, plan.lanes as i8);
+        self.store_gpr(iv, S1);
+        self.enc.jmp(&top);
+        // Scalar tail: if ivar >= bound exit the loop entirely.
+        self.enc.mark(&tail);
+        self.load_gpr(iv, S1);
+        self.load_gpr(self.val_var(plan.bound), S2);
+        cmp_rr(self.enc, S1, S2);
+        self.enc.jcc(CC_AE, &end_label);
+        // Fall through into the original scalar body ops; its terminator
+        // jumps to the header, which re-enters this block (vector check
+        // first, then the tail check) until the bound is reached.
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Whole-program native compilation
 // ---------------------------------------------------------------------------
 
@@ -3022,7 +3646,8 @@ fn reachable_fns(ctx: &Ctx, module: &Module, entry: &str) -> LResult<(Vec<usize>
 /// Compile a checked module to a native object (code + fixups + rodata).
 pub fn compile_native(ctx: &Ctx, module: &Module, freestanding: bool) -> LResult<ObjectFile> {
     let entry_name = if freestanding { "kernel".to_string() } else { "main".to_string() };
-    compile_native_entry(ctx, module, &entry_name, freestanding)
+    let (obj, _stats) = compile_native_entry(ctx, module, &entry_name, freestanding, true)?;
+    Ok(obj)
 }
 
 pub fn compile_native_entry(
@@ -3030,40 +3655,70 @@ pub fn compile_native_entry(
     module: &Module,
     entry_name: &str,
     freestanding: bool,
-) -> LResult<ObjectFile> {
+    allow_simd: bool,
+) -> LResult<(ObjectFile, CompileStats)> {
     let _ = freestanding;
     let (live, bss_size) = reachable_fns(ctx, module, entry_name)?;
     let entry_idx = live_name_index(ctx, module, entry_name);
     let mut enc = Enc::new();
     let mut uses_alloc = bss_size > 0;
+    let mut per_fn: Vec<FnStats> = (0..module.entries.len()).map(|_| FnStats::default()).collect();
+    let live_set: std::collections::HashSet<usize> = live.iter().copied().collect();
     for &i in &live {
         let e = &module.entries[i];
         let ir = e.ir.as_ref().unwrap();
+        let start = enc.buf.len();
         enc.mark(&format!("__fn_{}", i));
         let set = RegSet::sysv_amd64();
-        let mut g = FnGen {
-            ctx,
-            enc: &mut enc,
-            module,
-            fidx: i,
-            entry: e,
-            ir,
-            set,
-            locs: Vec::new(),
-            homes: Vec::new(),
-            nslots: ir.slots.len(),
-            nparams: e.params.len(),
-            sret: ret_is_agg(ctx, e.ret),
-            total_below: 0,
-            sub_amt: 0,
-            save_i_disp: 0,
-            save_x_disp: 0,
-            sret_disp: 0,
-            callee_saved: Vec::new(),
-            uses_alloc: false,
+        let (spills, simd_loops, frame_bytes, g_uses_alloc) = {
+            let mut g = FnGen {
+                ctx,
+                enc: &mut enc,
+                module,
+                fidx: i,
+                entry: e,
+                ir,
+                set,
+                locs: Vec::new(),
+                homes: Vec::new(),
+                nslots: ir.slots.len(),
+                nparams: e.params.len(),
+                sret: ret_is_agg(ctx, e.ret),
+                total_below: 0,
+                sub_amt: 0,
+                save_i_disp: 0,
+                save_x_disp: 0,
+                sret_disp: 0,
+                callee_saved: Vec::new(),
+                uses_alloc: false,
+                allow_simd,
+                spills: 0,
+                simd_loops: 0,
+                frame_bytes: 0,
+            };
+            g.gen();
+            (g.spills, g.simd_loops, g.frame_bytes, g.uses_alloc)
         };
-        g.gen();
-        uses_alloc = uses_alloc || g.uses_alloc;
+        uses_alloc = uses_alloc || g_uses_alloc;
+        let bytes = enc.buf.len() - start;
+        let insns: usize = ir.blocks.iter().map(|b| b.ops.len()).sum();
+        let calls = ir
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .filter(|x| matches!(x.op, Op::Call { .. }))
+            .count();
+        let traps = ir.blocks.iter().flat_map(|b| &b.ops).filter(|x| op_can_trap(&x.op)).count();
+        per_fn[i] = FnStats {
+            insns,
+            bytes,
+            stk_bytes: frame_bytes,
+            spills,
+            calls,
+            traps,
+            simd_loops: simd_loops as usize,
+        };
+        let _ = &live_set;
     }
     // _start: zero rbp, run checks, call entry, exit_group(result).
     enc.mark("_start");
@@ -3116,14 +3771,114 @@ pub fn compile_native_entry(
     rodata.extend_from_slice(&(9223372036854775808f32).to_bits().to_le_bytes());
     syms.insert("__f63_32".to_string(), SymVal::Rodata(f32_off));
 
-    Ok(ObjectFile {
-        code,
-        syms,
-        fixups,
-        rodata,
-        bss_size: 0,
-        entry: "_start".to_string(),
-    })
+    // Serialize fixed-array constants (e.g. sin-lut) into rodata so their
+    // bytes are present verbatim in the ELF64 image.
+    for ci in &module.consts {
+        if let Some(bytes) = serialize_const_array(ctx, ci) {
+            while rodata.len() % 8 != 0 {
+                rodata.push(0);
+            }
+            let off = rodata.len() as u64;
+            rodata.extend_from_slice(&bytes);
+            syms.insert(format!("__const_{}", ctx.sym_name(ci.name)), SymVal::Rodata(off));
+        }
+    }
+
+    let stats = CompileStats { per_fn, rodata_bytes: rodata.len() };
+    Ok((
+        ObjectFile {
+            code,
+            syms,
+            fixups,
+            rodata,
+            bss_size: 0,
+            entry: "_start".to_string(),
+        },
+        stats,
+    ))
+}
+
+/// Does this IR op potentially trap at runtime? (For `xray` trap counts.)
+fn op_can_trap(op: &Op) -> bool {
+    match op {
+        Op::Trap => true,
+        Op::Alu { op, .. } => matches!(op, AluOp::Add | AluOp::Sub | AluOp::Mul | AluOp::Div),
+        Op::IndexLd { len, .. } => len.is_some(),
+        Op::IndexSt { len, .. } => len.is_some(),
+        _ => false,
+    }
+}
+
+/// Serialize a fixed-array-of-scalars constant to its little-endian
+/// in-memory layout. Returns None for non-array/non-scalar constants.
+fn serialize_const_array(ctx: &Ctx, ci: &ConstInfo) -> Option<Vec<u8>> {
+    let (len, elem) = match &ctx.types[ci.ty.0 as usize] {
+        TypeInfo::Fixed { len, elem } => (*len, *elem),
+        _ => return None,
+    };
+    scalar_of(ctx, elem)?;
+    let ConstVal::Array(vals) = &ci.val else { return None };
+    if vals.len() != len as usize {
+        return None;
+    }
+    let total = type_size(ctx, ci.ty);
+    if total == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; total as usize];
+    let elem_bits = type_size(ctx, elem) * 8;
+    for (i, v) in vals.iter().enumerate() {
+        write_const_bits(ctx, elem, v, i as u64 * elem_bits, &mut buf)?;
+    }
+    Some(buf)
+}
+
+fn write_const_bits(ctx: &Ctx, ty: TypeId, val: &ConstVal, bit_off: u64, buf: &mut [u8]) -> Option<()> {
+    match val {
+        ConstVal::I(x) => {
+            let si = scalar_of(ctx, ty)?;
+            let bits = si.bits.min(64);
+            for b in 0..bits {
+                if (x >> b) & 1 == 1 {
+                    let pos = bit_off + b as u64;
+                    let byte = (pos / 8) as usize;
+                    if byte >= buf.len() {
+                        return None;
+                    }
+                    buf[byte] |= 1u8 << (pos % 8);
+                }
+            }
+            Some(())
+        }
+        ConstVal::F(f) => {
+            let si = scalar_of(ctx, ty)?;
+            let raw: u64 = if si.bits == 32 { (*f as f32).to_bits() as u64 } else { f.to_bits() };
+            write_const_bits(ctx, ty, &ConstVal::I(raw), bit_off, buf)
+        }
+        ConstVal::Unit => Some(()),
+        ConstVal::Array(vals) => {
+            let elem = match &ctx.types[ty.0 as usize] {
+                TypeInfo::Fixed { elem, .. } => *elem,
+                _ => return None,
+            };
+            let eb = type_size(ctx, elem) * 8;
+            for (i, v) in vals.iter().enumerate() {
+                write_const_bits(ctx, elem, v, bit_off + i as u64 * eb, buf)?;
+            }
+            Some(())
+        }
+        ConstVal::Struct(vals) => {
+            let st = struct_info(ctx, ty)?.clone();
+            let fields: Vec<&FieldInfo> = st.fields.iter().filter(|f| !f.pad).collect();
+            if fields.len() != vals.len() {
+                return None;
+            }
+            for (f, v) in fields.iter().zip(vals.iter()) {
+                write_const_bits(ctx, f.ty, v, bit_off + f.bit_off, buf)?;
+            }
+            Some(())
+        }
+    }
 }
 
 fn live_name_index(ctx: &Ctx, module: &Module, name: &str) -> usize {

@@ -1838,8 +1838,58 @@ impl<'a> FnCheck<'a> {
             }
         }
     }
+    /// Typed hole `_?`: report the goal type, in-scope bindings with
+    /// their modes, unconsumed linear obligations, and in-scope fns
+    /// whose return type matches the goal.
+    fn hole_err(&self, span: SpanId, expected: Option<TypeId>) -> Err {
+        let exp_name = expected.map(|e| ty_name(self.ctx, e)).unwrap_or_else(|| "?".to_string());
+        let mut seen: Vec<SymId> = Vec::new();
+        let mut binds: Vec<String> = Vec::new();
+        for l in self.locals.iter().rev() {
+            if seen.contains(&l.name) {
+                continue;
+            }
+            seen.push(l.name);
+            let mode = match l.pmode {
+                Some(Mode::Mut) => "~",
+                Some(Mode::Move) => "^",
+                _ => "",
+            };
+            binds.push(format!("{}{}:{}", mode, self.ctx.sym_name(l.name), ty_name(self.ctx, l.ty)));
+        }
+        let mut lin: Vec<String> = Vec::new();
+        for l in &self.locals {
+            if l.linear && self.lin_get(l.slot) && !lin.iter().any(|x| x == &format!("{}:{}", self.ctx.sym_name(l.name), ty_name(self.ctx, l.ty))) {
+                lin.push(format!("{}:{}", self.ctx.sym_name(l.name), ty_name(self.ctx, l.ty)));
+            }
+        }
+        let mut cands: Vec<String> = Vec::new();
+        if let Some(e) = expected {
+            for s in &self.sigs {
+                if ty_eq(self.ctx, s.ret, e, 0) {
+                    cands.push(self.ctx.sym_name(s.name).to_string());
+                }
+            }
+        }
+        err(
+            "E026",
+            span,
+            "typed-hole",
+            format!(
+                "typed hole _?: expected {}; scope: [{}]; unconsumed linear: [{}]; fns returning {}: {}",
+                exp_name,
+                binds.join(", "),
+                lin.join(", "),
+                exp_name,
+                if cands.is_empty() { "none".to_string() } else { cands.join(", ") }
+            ),
+        )
+    }
     fn sym_expr(&mut self, s: SymId, span: SpanId, expected: Option<TypeId>) -> LResult<(SVal, TypeId)> {
         let name = self.ctx.sym_name(s).to_string();
+        if name == "_?" {
+            return Err(self.hole_err(span, expected));
+        }
         if name == "true" || name == "false" {
             let bt = bool_ty(self.ctx);
             let v = self.val(Op::ConstBool(name == "true"), bt);
@@ -1978,7 +2028,12 @@ impl<'a> FnCheck<'a> {
                 }
                 self.expr(x, expected)
             }
-            SexpKind::Try(x) => self.try_expr(x, span),
+            SexpKind::Try(x) => {
+                if self.ctx.sym_of(x).map_or(false, |s| self.ctx.sym_name(s) == "_") {
+                    return Err(self.hole_err(span, expected));
+                }
+                self.try_expr(x, span)
+            }
             SexpKind::Bracket(es) => self.array_literal(&es, expected, span),
             SexpKind::List(es) => {
                 if es.is_empty() {
@@ -2149,7 +2204,23 @@ impl<'a> FnCheck<'a> {
         };
         let v = match self.ctx.kind(idx_form).clone() {
             SexpKind::Int(i) => i,
-            _ => return Err(err("E015", span, "type", "const array index must be a literal in M1".to_string())),
+            _ => {
+                // Variable index: materialise the whole const array, then
+                // bounds-checked IndexLd (len is the static array length).
+                let uty = usize_ty(self.ctx);
+                let (iv0, it) = self.expr(idx_form, Some(uty))?;
+                let iv = if ty_eq(self.ctx, it, uty, 0) {
+                    iv0
+                } else if scalar_of(self.ctx, it).map_or(false, |s| !s.float) {
+                    self.cast(iv0, uty)
+                } else {
+                    return Err(err("E015", span, "type", "const array index must be an integer".to_string()));
+                };
+                let base = self.const_to_val(&ci.val, ci.ty, span)?;
+                let lv = self.usize_const(len);
+                let v = self.val(Op::IndexLd { base, idx: iv, len: Some(lv) }, elem);
+                return Ok((v, elem));
+            }
         };
         if v < 0 || v as u64 >= len {
             return Err(err("E016", span, "literal-range", format!("index {} out of range for length {}", v, len)));
