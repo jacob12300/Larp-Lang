@@ -267,7 +267,7 @@ fn truthy(ctx: &Ctx, v: ValId) -> bool {
 }
 
 fn let_pairs(ctx: &Ctx, binds: SexpId, span: SpanId) -> LResult<Vec<(SymId, SexpId)>> {
-    let es = ctx.elems(binds);
+    let es = ctx.elems_ref(binds);
     if !matches!(ctx.kind(binds), SexpKind::List(_) | SexpKind::Bracket(_)) {
         return Err(bad_form(span, "let bindings must be a list"));
     }
@@ -287,7 +287,7 @@ fn let_pairs(ctx: &Ctx, binds: SexpId, span: SpanId) -> LResult<Vec<(SymId, Sexp
     }
     let mut out = Vec::new();
     for b in es {
-        let p = ctx.elems(b);
+        let p = ctx.elems_ref(*b);
         if p.len() != 2 {
             return Err(bad_form(span, "let binding must be (name expr)"));
         }

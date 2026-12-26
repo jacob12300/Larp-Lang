@@ -6,6 +6,7 @@ pub mod check;
 pub mod elf;
 pub mod emit_c;
 pub mod eval;
+pub mod fxhash;
 pub mod ir;
 pub mod live;
 pub mod macho;
@@ -20,7 +21,7 @@ use sexpr::{SNode, SexpKind};
 
 macro_rules! id {
     ($n:ident) => {
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
         pub struct $n(pub u32);
     };
 }
@@ -106,6 +107,7 @@ pub struct Ctx {
     pub spans: Vec<Span>,
     pub sexps: Vec<SNode>,
     pub syms: Vec<String>,
+    pub sym_map: fxhash::FxHashMap<String, u32>,
     pub vals: Vec<Val>,
     pub envs: Vec<Env>,
     pub cells: Vec<ValId>,
@@ -118,6 +120,17 @@ pub struct Ctx {
 }
 pub const NIL_VAL: ValId = ValId(0);
 
+/// Thread count for the per-function parallel passes (opt, regalloc,
+/// encode). Returns 1 below 64 work units so small programs take the
+/// plain serial path; output bytes are identical either way.
+pub fn par_threads(units: usize) -> usize {
+    if units < 64 {
+        return 1;
+    }
+    let n = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1);
+    n.min(8).min(units).max(1)
+}
+
 impl Ctx {
     pub fn new() -> Self {
         Ctx {
@@ -125,6 +138,7 @@ impl Ctx {
             spans: Vec::new(),
             sexps: Vec::new(),
             syms: Vec::new(),
+            sym_map: fxhash::FxHashMap::default(),
             vals: vec![Val::Nil],
             envs: Vec::new(),
             cells: Vec::new(),
@@ -136,15 +150,32 @@ impl Ctx {
         }
     }
     pub fn intern(&mut self, s: &str) -> SymId {
-        if let Some(i) = self.syms.iter().position(|x| x == s) {
-            SymId(i as u32)
-        } else {
-            self.syms.push(s.to_string());
-            SymId(self.syms.len() as u32 - 1)
+        if let Some(i) = self.sym_map.get(s) {
+            return SymId(*i);
         }
+        let id = self.syms.len() as u32;
+        self.syms.push(s.to_string());
+        self.sym_map.insert(s.to_string(), id);
+        SymId(id)
     }
     pub fn sym_name(&self, id: SymId) -> &str {
         &self.syms[id.0 as usize]
+    }
+    /// Release the Stage-0 stores once `check::compile` has lowered
+    /// to IR: opt/regalloc/emit never read sexps/vals/envs/cells, so
+    /// the build path frees them before optimising to cut peak RSS.
+    /// Spans/files/syms/types are kept for error formatting + codegen.
+    pub fn drop_frontend_stores(&mut self) {
+        self.sexps.clear();
+        self.sexps.shrink_to_fit();
+        self.vals.clear();
+        self.vals.shrink_to_fit();
+        self.envs.clear();
+        self.envs.shrink_to_fit();
+        self.cells.clear();
+        self.cells.shrink_to_fit();
+        self.macros.clear();
+        self.macros.shrink_to_fit();
     }
     pub fn mk_span(&mut self, file: u32, start: u32, end: u32, parent: SpanId) -> SpanId {
         self.spans.push(Span { file, start, end, parent });

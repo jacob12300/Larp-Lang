@@ -11,6 +11,16 @@ fn err(code: &'static str, span: SpanId, rule: &'static str, msg: String) -> Err
     Err::new(code, span, rule, msg)
 }
 
+/// Phase timers for `larp build --timings` (nanoseconds, accumulated
+/// across calls within one process; the CLI resets them per build).
+pub static EXPAND_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static CHECK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static IR_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn phase_add(slot: &std::sync::atomic::AtomicU64, t: std::time::Instant) {
+    slot.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 // ---- Types ------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -649,7 +659,7 @@ fn register_types(ctx: &mut Ctx, forms: &[SexpId], skip_existing: bool) -> LResu
     let mut names: Vec<SymId> = Vec::new();
     for f in forms {
         if ctx.head_sym(*f).map_or(false, |s| ctx.sym_name(s) == "type") {
-            let es = ctx.elems(*f);
+            let es = ctx.elems_ref(*f);
             if es.len() < 2 {
                 return Err(err("E104", ctx.span(*f), "bad-form", "type needs a name".to_string()));
             }
@@ -668,7 +678,7 @@ fn register_types(ctx: &mut Ctx, forms: &[SexpId], skip_existing: bool) -> LResu
     let mut ids: Vec<TypeId> = Vec::new();
     for (k, f) in decls.iter().enumerate() {
         let name = names[k];
-        let es = ctx.elems(*f);
+        let es = ctx.elems_ref(*f);
         let _ = es;
         let id = TypeId(ctx.types.len() as u32);
         ctx.types.push(TypeInfo::Struct(StructInfo {
@@ -927,7 +937,7 @@ fn const_cast(v: ConstVal, si: &ScalarInfo) -> ConstVal {
 /// Constructor argument forms -> (field-name, arg-form) for all non-pad fields.
 fn parse_ctor_fields(ctx: &Ctx, sty: TypeId, form: SexpId) -> LResult<Vec<(SymId, SexpId)>> {
     let span = ctx.span(form);
-    let es = ctx.elems(form);
+    let es = ctx.elems_ref(form);
     let st = struct_info(ctx, sty).ok_or_else(|| err("E017", span, "shape", "not a struct type".to_string()))?;
     let nonpad: Vec<&FieldInfo> = st.fields.iter().filter(|f| !f.pad).collect();
     let named = es.len() > 1 && matches!(ctx.kind(es[1]), SexpKind::Sym(s) if ctx.sym_name(*s).starts_with(':'));
@@ -985,7 +995,7 @@ fn parse_const(ctx: &mut Ctx, form: SexpId) -> LResult<ConstInfo> {
             }
             i += 2;
         } else if ctx.head_sym(f).map_or(false, |s| ctx.sym_name(s) == ":section") {
-            let inner = ctx.elems(f);
+            let inner = ctx.elems_ref(f);
             if inner.len() == 2 {
                 if let SexpKind::Str(s) = ctx.kind(inner[1]).clone() {
                     section = Some(ctx.sym_name(s).to_string());
@@ -1067,26 +1077,36 @@ pub fn compile(ctx: &mut Ctx, forms: &[SexpId], fuel: &mut Fuel) -> LResult<Modu
     if fuel.max_depth < 65536 {
         fuel.max_depth = 65536;
     }
-    register_types(ctx, forms, false)?;
+    let t = std::time::Instant::now();
+    let rt1 = register_types(ctx, forms, false);
+    phase_add(&CHECK_NS, t);
+    rt1?;
     let env = crate::eval::std_env(ctx);
-    let expanded = crate::eval::expand(ctx, forms, env, fuel)?;
-    register_types(ctx, &expanded, true)?;
+    let t = std::time::Instant::now();
+    let expanded_r = crate::eval::expand(ctx, forms, env, fuel);
+    phase_add(&EXPAND_NS, t);
+    let expanded = expanded_r?;
+    let t = std::time::Instant::now();
+    let rt2 = register_types(ctx, &expanded, true);
+    phase_add(&CHECK_NS, t);
+    rt2?;
     let mut module = Module { entries: Vec::new(), consts: Vec::new(), checks: Vec::new() };
+    let mut seen_names: crate::fxhash::FxHashSet<SymId> = Default::default();
     for f in &expanded {
         if ctx.head_sym(*f).map_or(false, |s| ctx.sym_name(s) == "const") {
             let ci = parse_const(ctx, *f)?;
-            if module.consts.iter().any(|c| c.name == ci.name) {
+            if !seen_names.insert(ci.name) {
                 return Err(err("E011", ci.span, "duplicate", format!("duplicate const {}", ctx.sym_name(ci.name))));
             }
             module.consts.push(ci);
         }
     }
     for f in &expanded {
-        let hs = ctx.head_sym(*f).map(|s| ctx.sym_name(s).to_string());
-        let is_ext = hs.as_deref() == Some("ext");
-        if hs.as_deref() == Some("fn") || is_ext {
+        let hs = ctx.head_sym(*f);
+        let is_ext = hs.map_or(false, |s| ctx.sym_name(s) == "ext");
+        if hs.map_or(false, |s| ctx.sym_name(s) == "fn") || is_ext {
             let fi = parse_sig(ctx, *f, is_ext)?;
-            if module.entries.iter().any(|e| e.name == fi.name) || module.consts.iter().any(|c| c.name == fi.name) {
+            if !seen_names.insert(fi.name) {
                 return Err(err("E011", fi.span, "duplicate", format!("duplicate declaration {}", ctx.sym_name(fi.name))));
             }
             module.entries.push(fi);
@@ -1095,21 +1115,25 @@ pub fn compile(ctx: &mut Ctx, forms: &[SexpId], fuel: &mut Fuel) -> LResult<Modu
     // Signature table + name index built ONCE for all fn lowerings
     // (previously rebuilt per function: O(F^2) allocations on big modules).
     let sigs: Vec<Sig> = module.entries.iter().map(|e| Sig { name: e.name, params: e.params.clone(), ret: e.ret }).collect();
-    let fn_index: std::collections::HashMap<u32, usize> =
+    let fn_index: crate::fxhash::FxHashMap<u32, usize> =
         sigs.iter().enumerate().map(|(i, sg)| (sg.name.0, i)).collect();
+    phase_add(&CHECK_NS, t);
     for idx in 0..module.entries.len() {
         if !module.entries[idx].body.is_empty() {
-            let ir = FnCheck::lower(ctx, &module, idx, &sigs, &fn_index)?;
-            module.entries[idx].ir = Some(ir);
+            let t = std::time::Instant::now();
+            let ir_r = FnCheck::lower(ctx, &module, idx, &sigs, &fn_index);
+            phase_add(&IR_NS, t);
+            module.entries[idx].ir = Some(ir_r?);
         }
     }
     let mut cn = 0usize;
     for f in &expanded {
         if ctx.head_sym(*f).map_or(false, |s| ctx.sym_name(s) == "check") {
-            let es = ctx.elems(*f);
+            let es = ctx.elems_ref(*f);
             if es.len() != 2 {
                 return Err(err("E012", ctx.span(*f), "arity", "check needs one expression".to_string()));
             }
+            let body_form = es[1];
             let nm = ctx.intern(&format!("#check{}", cn));
             cn += 1;
             let bt = bool_ty(ctx);
@@ -1120,11 +1144,13 @@ pub fn compile(ctx: &mut Ctx, forms: &[SexpId], fuel: &mut Fuel) -> LResult<Modu
                 span: ctx.span(*f),
                 ir: None,
                 lib: None,
-                body: vec![es[1]],
+                body: vec![body_form],
             });
             let idx = module.entries.len() - 1;
-            let ir = FnCheck::lower(ctx, &module, idx, &sigs, &fn_index)?;
-            module.entries[idx].ir = Some(ir);
+            let t = std::time::Instant::now();
+            let ir_r = FnCheck::lower(ctx, &module, idx, &sigs, &fn_index);
+            phase_add(&IR_NS, t);
+            module.entries[idx].ir = Some(ir_r?);
             module.checks.push(idx as u32);
         }
     }
@@ -1190,7 +1216,7 @@ fn slice_ty(ctx: &mut Ctx, elem: TypeId) -> TypeId {
 struct FnCheck<'a> {
     ctx: &'a mut Ctx,
     sigs: &'a [Sig],
-    fn_index: &'a std::collections::HashMap<u32, usize>,
+    fn_index: &'a crate::fxhash::FxHashMap<u32, usize>,
     consts: &'a [ConstInfo],
     ret_ty: TypeId,
     ir: IrFn,
@@ -1210,7 +1236,7 @@ struct FnCheck<'a> {
 }
 
 impl<'a> FnCheck<'a> {
-    fn lower(ctx: &'a mut Ctx, module: &Module, idx: usize, sigs: &'a [Sig], fn_index: &'a std::collections::HashMap<u32, usize>) -> LResult<IrFn> {
+    fn lower(ctx: &'a mut Ctx, module: &Module, idx: usize, sigs: &'a [Sig], fn_index: &'a crate::fxhash::FxHashMap<u32, usize>) -> LResult<IrFn> {
         let entry = &module.entries[idx];
         let fname = ctx.sym_name(entry.name).to_string();
         let params = entry.params.clone();
@@ -1646,7 +1672,7 @@ impl<'a> FnCheck<'a> {
         };
         match self.ctx.types[base_ty.0 as usize].clone() {
             TypeInfo::Fixed { len, .. } => {
-                if let SexpKind::Int(v) = self.ctx.kind(idx_form).clone() {
+                if let Some(v) = self.ctx.int_of(idx_form) {
                     if v < 0 || v as u64 >= len {
                         return Err(err("E016", span, "literal-range", format!("index {} out of range for length {}", v, len)));
                     }
@@ -1671,7 +1697,7 @@ impl<'a> FnCheck<'a> {
                         if narrowed(&LenKey::Const(n), &self.narrow) {
                             return Ok((iv, None, false));
                         }
-                        if let SexpKind::Int(v) = self.ctx.kind(idx_form).clone() {
+                        if let Some(v) = self.ctx.int_of(idx_form) {
                             if v < 0 || v as u64 >= n {
                                 return Err(err("E016", span, "literal-range", format!("index {} out of range for length {}", v, n)));
                             }
@@ -1693,9 +1719,18 @@ impl<'a> FnCheck<'a> {
         }
     }
     fn resolve_place(&mut self, form: SexpId, span: SpanId) -> LResult<Place> {
-        match self.ctx.kind(form).clone() {
-            SexpKind::Mut(x) | SexpKind::Move(x) | SexpKind::Try(x) => self.resolve_place(x, span),
-            SexpKind::Sym(s) => {
+        // Copy scalar payloads + first three kids out first: arms below
+        // recurse with &mut self, so no borrow of the kind may be live.
+        enum K { Wrap(SexpId), Sym(SymId), List(Option<SexpId>, Option<SexpId>, Option<SexpId>, usize), Other }
+        let k = match self.ctx.kind(form) {
+            SexpKind::Mut(x) | SexpKind::Move(x) | SexpKind::Try(x) => K::Wrap(*x),
+            SexpKind::Sym(s) => K::Sym(*s),
+            SexpKind::List(es) => K::List(es.first().copied(), es.get(1).copied(), es.get(2).copied(), es.len()),
+            _ => K::Other,
+        };
+        match k {
+            K::Wrap(x) => self.resolve_place(x, span),
+            K::Sym(s) => {
                 if let Some(l) = self.lookup(s) {
                     return Ok(Place { slot: l.slot, path: Vec::new(), ty: l.ty, root: s });
                 }
@@ -1704,12 +1739,12 @@ impl<'a> FnCheck<'a> {
                 }
                 Err(err("E010", span, "undefined", format!("undefined symbol {}", self.ctx.sym_name(s))))
             }
-            SexpKind::List(es) => {
-                if es.len() >= 3 && self.ctx.sym_of(es[0]).map_or(false, |s| self.ctx.sym_name(s) == "get") {
-                    let mut base = self.resolve_place(es[1], span)?;
+            K::List(e0, e1, e2, n) => {
+                if n >= 3 && e0.map_or(false, |h| self.ctx.sym_of(h).map_or(false, |s| self.ctx.sym_name(s) == "get")) {
+                    let mut base = self.resolve_place(e1.unwrap(), span)?;
                     let sty = base.ty;
                     let st = struct_info(self.ctx, sty).cloned().ok_or_else(|| err("E017", span, "shape", "field access on non-struct".to_string()))?;
-                    let fname = self.ctx.sym_of(es[2]).ok_or_else(|| err("E104", span, "bad-form", "field name must be a symbol".to_string()))?;
+                    let fname = self.ctx.sym_of(e2.unwrap()).ok_or_else(|| err("E104", span, "bad-form", "field name must be a symbol".to_string()))?;
                     let fidx = st.fields.iter().position(|f| !f.pad && f.name == fname)
                         .ok_or_else(|| err("E010", span, "undefined", format!("no field {} on {}", self.ctx.sym_name(fname), ty_name(self.ctx, sty))))?;
                     let fty = st.fields[fidx].ty;
@@ -1717,13 +1752,13 @@ impl<'a> FnCheck<'a> {
                     base.ty = fty;
                     return Ok(base);
                 }
-                if es.len() == 2 {
-                    if let Some(hs) = self.ctx.sym_of(es[0]) {
+                if n == 2 {
+                    if let Some(hs) = e0.and_then(|h| self.ctx.sym_of(h)) {
                         if let Some(l) = self.lookup(hs) {
                             if matches!(self.ctx.types[l.ty.0 as usize], TypeInfo::Soa { .. } | TypeInfo::Aos { .. } | TypeInfo::Fixed { .. } | TypeInfo::Slice { .. }) {
                                 let elem = elem_of(self.ctx, l.ty, span)?;
                                 let bv = self.load_slot(l.slot, l.ty);
-                                let (idx, len, _) = self.bounds_for(es[0], bv, l.ty, es[1])?;
+                                let (idx, len, _) = self.bounds_for(e0.unwrap(), bv, l.ty, e1.unwrap())?;
                                 return Ok(Place { slot: l.slot, path: vec![PElem::Index { idx, len, elem }], ty: elem, root: hs });
                             }
                         }
@@ -1731,7 +1766,7 @@ impl<'a> FnCheck<'a> {
                 }
                 Err(err("E015", span, "type", "not a mutable place".to_string()))
             }
-            _ => Err(err("E015", span, "type", "not a mutable place".to_string())),
+            K::Other => Err(err("E015", span, "type", "not a mutable place".to_string())),
         }
     }
     fn place_addr_check(&self, place: &Place, span: SpanId) -> LResult<()> {
@@ -1792,9 +1827,9 @@ impl<'a> FnCheck<'a> {
         }
     }
     fn root_sym(&self, form: SexpId) -> Option<SymId> {
-        match self.ctx.kind(form).clone() {
-            SexpKind::Sym(s) => Some(s),
-            SexpKind::Mut(x) | SexpKind::Move(x) | SexpKind::Try(x) => self.root_sym(x),
+        match self.ctx.kind(form) {
+            SexpKind::Sym(s) => Some(*s),
+            SexpKind::Mut(x) | SexpKind::Move(x) | SexpKind::Try(x) => self.root_sym(*x),
             SexpKind::List(es) => {
                 if !es.is_empty() {
                     if let Some(h) = self.ctx.sym_of(es[0]) {
@@ -1920,7 +1955,7 @@ impl<'a> FnCheck<'a> {
         Ok((v, t))
     }
     fn let_pairs2(&self, binds: SexpId, span: SpanId) -> LResult<Vec<(SymId, SexpId)>> {
-        let es = self.ctx.elems(binds);
+        let es = self.ctx.elems_ref(binds);
         if !matches!(self.ctx.kind(binds), SexpKind::List(_) | SexpKind::Bracket(_)) {
             return Err(err("E104", span, "bad-form", "let bindings must be a list".to_string()));
         }
@@ -1939,7 +1974,7 @@ impl<'a> FnCheck<'a> {
         }
         let mut out = Vec::new();
         for b in es {
-            let p = self.ctx.elems(b);
+            let p = self.ctx.elems_ref(*b);
             if p.len() != 2 {
                 return Err(err("E104", span, "bad-form", "let binding must be (name expr)".to_string()));
             }
@@ -1949,7 +1984,7 @@ impl<'a> FnCheck<'a> {
         Ok(out)
     }
     fn narrow_form(&mut self, cond: SexpId, truth: bool) {
-        let es = self.ctx.elems(cond);
+        let es = self.ctx.elems_ref(cond);
         if es.len() == 2 && self.ctx.sym_of(es[0]).map_or(false, |s| self.ctx.sym_name(s) == "not") {
             self.narrow_form(es[1], !truth);
             return;
@@ -1968,7 +2003,7 @@ impl<'a> FnCheck<'a> {
             }
             Some("!=") => {
                 if truth {
-                    if let SexpKind::Int(0) = self.ctx.kind(es[2]).clone() {
+                    if self.ctx.int_of(es[2]) == Some(0) {
                         if let Some(d) = self.ctx.sym_of(es[1]) {
                             self.nonzero.push(d);
                         }
@@ -1977,7 +2012,7 @@ impl<'a> FnCheck<'a> {
             }
             Some("=") => {
                 if !truth {
-                    if let SexpKind::Int(0) = self.ctx.kind(es[2]).clone() {
+                    if self.ctx.int_of(es[2]) == Some(0) {
                         if let Some(d) = self.ctx.sym_of(es[1]) {
                             self.nonzero.push(d);
                         }
@@ -2004,12 +2039,29 @@ impl<'a> FnCheck<'a> {
     }
     fn expr_inner(&mut self, form: SexpId, expected: Option<TypeId>) -> LResult<(SVal, TypeId)> {
         let span = self.ctx.span(form);
-        match self.ctx.kind(form).clone() {
-            SexpKind::Int(v) => {
+        // Copy scalar payloads out of the kind first: List/Bracket arms
+        // call &mut self sub-dispatchers, so no borrow of the kind may
+        // be live. List/Bracket kids go into a stack buffer (heap only
+        // beyond 16) instead of a Vec clone per node.
+        enum K { Int(i64), Float(f64), Str, Sym(SymId), Mut(SexpId), Move(SexpId), Try(SexpId), Bracket, List, Other }
+        let k = match self.ctx.kind(form) {
+            SexpKind::Int(v) => K::Int(*v),
+            SexpKind::Float(v) => K::Float(*v),
+            SexpKind::Str(_) => K::Str,
+            SexpKind::Sym(s) => K::Sym(*s),
+            SexpKind::Mut(x) => K::Mut(*x),
+            SexpKind::Move(x) => K::Move(*x),
+            SexpKind::Try(x) => K::Try(*x),
+            SexpKind::Bracket(_) => K::Bracket,
+            SexpKind::List(_) => K::List,
+            _ => K::Other,
+        };
+        match k {
+            K::Int(v) => {
                 let ty = self.lit_int_ty(v, expected, span)?;
                 Ok((self.val(Op::ConstI(v), ty), ty))
             }
-            SexpKind::Float(v) => {
+            K::Float(v) => {
                 let ty = match expected {
                     Some(e) if scalar_of(self.ctx, e).map_or(false, |s| s.float) => e,
                     Some(e) if scalar_of(self.ctx, e).is_some() => {
@@ -2019,10 +2071,10 @@ impl<'a> FnCheck<'a> {
                 };
                 Ok((self.val(Op::ConstF(v), ty), ty))
             }
-            SexpKind::Str(_) => Err(err("E015", span, "type", "string literal is not a Stage-1 value".to_string())),
-            SexpKind::Sym(s) => self.sym_expr(s, span, expected),
-            SexpKind::Mut(x) => self.expr(x, expected),
-            SexpKind::Move(x) => {
+            K::Str => Err(err("E015", span, "type", "string literal is not a Stage-1 value".to_string())),
+            K::Sym(s) => self.sym_expr(s, span, expected),
+            K::Mut(x) => self.expr(x, expected),
+            K::Move(x) => {
                 if let Some(s) = self.ctx.sym_of(x) {
                     if let Some(l) = self.lookup(s) {
                         self.check_use(l.slot, span)?;
@@ -2033,142 +2085,190 @@ impl<'a> FnCheck<'a> {
                 }
                 self.expr(x, expected)
             }
-            SexpKind::Try(x) => {
+            K::Try(x) => {
                 if self.ctx.sym_of(x).map_or(false, |s| self.ctx.sym_name(s) == "_") {
                     return Err(self.hole_err(span, expected));
                 }
                 self.try_expr(x, span)
             }
-            SexpKind::Bracket(es) => self.array_literal(&es, expected, span),
-            SexpKind::List(es) => {
-                if es.is_empty() {
+            K::Bracket => {
+                let n = self.ctx.elems_ref(form).len();
+                if n <= 16 {
+                    let mut buf = [form; 16];
+                    buf[..n].copy_from_slice(self.ctx.elems_ref(form));
+                    self.array_literal(&buf[..n], expected, span)
+                } else {
+                    let v = self.ctx.elems(form);
+                    self.array_literal(&v, expected, span)
+                }
+            }
+            K::List => {
+                let n = self.ctx.elems_ref(form).len();
+                if n <= 16 {
+                    let mut buf = [form; 16];
+                    buf[..n].copy_from_slice(self.ctx.elems_ref(form));
+                    self.list_expr(form, &buf[..n], expected, span)
+                } else {
+                    let v = self.ctx.elems(form);
+                    self.list_expr(form, &v, expected, span)
+                }
+            }
+            K::Other => Err(err("E104", span, "bad-form", "Stage-0 form in Stage-1 code".to_string())),
+        }
+    }
+    fn list_expr(&mut self, form: SexpId, es: &[SexpId], expected: Option<TypeId>, span: SpanId) -> LResult<(SVal, TypeId)> {
+        if es.is_empty() {
+            let ut = unit_ty();
+            return Ok((self.zero_val(ut, span)?, ut));
+        }
+        if let Some(hs) = self.ctx.sym_of(es[0]) {
+            // Two-step dispatch: &str -> Copy tag (borrow ends), then
+            // &mut self calls. The name String is materialised only
+            // for the sub-dispatchers that take &str.
+            enum Head { If, Do, Let, Def, Set, Defer, Fence, Return, For, MatchKw, As, Get, Len, Slice, Asm, Comptime, Meta, FnKw, Check, SumCtor, SoaAos, Logic, Not, Binop, Cmp, Other }
+            let head = match self.ctx.sym_name(hs) {
+                "if" => Head::If,
+                "do" => Head::Do,
+                "let" => Head::Let,
+                "def" => Head::Def,
+                "set" => Head::Set,
+                "defer" => Head::Defer,
+                "fence" => Head::Fence,
+                "return" => Head::Return,
+                "for" => Head::For,
+                "match" => Head::MatchKw,
+                "as" => Head::As,
+                "get" => Head::Get,
+                "len" => Head::Len,
+                "slice" => Head::Slice,
+                "asm" => Head::Asm,
+                "comptime" => Head::Comptime,
+                "meta" => Head::Meta,
+                "fn" => Head::FnKw,
+                "check" => Head::Check,
+                "ok" | "err" | "some" | "none" => Head::SumCtor,
+                "soa" | "aos" => Head::SoaAos,
+                "&&" | "||" => Head::Logic,
+                "not" => Head::Not,
+                "shl" | "lsr" | "asr" | "and" | "or" | "xor" | "+" | "-" | "*" | "/" | "+%" | "-%" | "*%" | "+|" | "-|" | "*|" => Head::Binop,
+                "<" | ">" | "<=" | ">=" | "=" | "!=" => Head::Cmp,
+                _ => Head::Other,
+            };
+            match head {
+                Head::If => return self.if_expr(es, expected, form),
+                Head::Do => return self.do_expr(es, expected, form),
+                Head::Let => return self.let_expr(es, expected, form),
+                Head::Def => {
+                    if es.len() != 3 {
+                        return Err(err("E012", span, "arity", "def needs name expr".to_string()));
+                    }
+                    let nm = self.ctx.sym_of(es[1]).ok_or_else(|| err("E104", span, "bad-form", "def name must be a symbol".to_string()))?;
+                    return self.bind_local(nm, es[2], span);
+                }
+                Head::Set => return self.set_expr(es, span),
+                Head::Defer => {
+                    if es.len() != 2 {
+                        return Err(err("E012", span, "arity", "defer needs one expression".to_string()));
+                    }
+                    let d = self.scopes.len();
+                    self.defers.push((d, es[1]));
                     let ut = unit_ty();
                     return Ok((self.zero_val(ut, span)?, ut));
                 }
-                if let Some(hs) = self.ctx.sym_of(es[0]) {
-                    let hn = self.ctx.sym_name(hs).to_string();
-                    match hn.as_str() {
-                        "if" => return self.if_expr(&es, expected, form),
-                        "do" => return self.do_expr(&es, expected, form),
-                        "let" => return self.let_expr(&es, expected, form),
-                        "def" => {
-                            if es.len() != 3 {
-                                return Err(err("E012", span, "arity", "def needs name expr".to_string()));
-                            }
-                            let nm = self.ctx.sym_of(es[1]).ok_or_else(|| err("E104", span, "bad-form", "def name must be a symbol".to_string()))?;
-                            return self.bind_local(nm, es[2], span);
-                        }
-                        "set" => return self.set_expr(&es, span),
-                        "defer" => {
-                            if es.len() != 2 {
-                                return Err(err("E012", span, "arity", "defer needs one expression".to_string()));
-                            }
-                            let d = self.scopes.len();
-                            self.defers.push((d, es[1]));
-                            let ut = unit_ty();
-                            return Ok((self.zero_val(ut, span)?, ut));
-                        }
-                        "fence" => {
-                            if es.len() > 2 {
-                                return Err(err("E012", span, "arity", "fence takes at most one mode argument".to_string()));
-                            }
-                            if es.len() == 2 {
-                                let ok = self.ctx.sym_of(es[1]).map_or(false, |s| matches!(self.ctx.sym_name(s), "acq" | "rel" | "seq"));
-                                if !ok {
-                                    return Err(err("E104", span, "bad-form", "fence mode must be acq, rel, or seq".to_string()));
-                                }
-                            }
-                            self.stmt_op(Op::Fence);
-                            let ut = unit_ty();
-                            return Ok((self.zero_val(ut, span)?, ut));
-                        }
-                        "return" => {
-                            if es.len() != 2 {
-                                return Err(err("E012", span, "arity", "return needs one expression".to_string()));
-                            }
-                            let (v, t) = self.expr(es[1], Some(self.ret_ty))?;
-                            let v = self.unify(self.ret_ty, v, t, es[1])?;
-                            self.emit_ret(v, span)?;
-                            self.ensure();
-                            let dv = self.zero_val(self.ret_ty, span)?;
-                            return Ok((dv, self.ret_ty));
-                        }
-                        "for" => return self.for_expr(&es, span),
-                        "match" => return self.match_expr(&es, expected, form),
-                        "as" => return self.cast_expr(&es, span),
-                        "get" => return self.get_expr(&es, span),
-                        "len" => return self.len_expr(&es, span),
-                        "slice" => return self.slice_expr(&es, span),
-                        "asm" => {
-                            if !self.has_sys {
-                                return Err(err("E006", span, "raw-without-sys", "asm requires a ~sys parameter in scope".to_string()));
-                            }
-                            let ut = unit_ty();
-                            return Ok((self.zero_val(ut, span)?, ut));
-                        }
-                        "comptime" => return Err(err("E104", span, "bad-form", "comptime reflection is a Stage-0 facility".to_string())),
-                        "meta" => return Err(err("E104", span, "bad-form", "meta inside Stage-1 body".to_string())),
-                        "fn" => return Err(err("E104", span, "bad-form", "Stage-1 closures unsupported in M1".to_string())),
-                        "check" => return Err(err("E104", span, "bad-form", "check is a top-level form".to_string())),
-                        "ok" | "err" | "some" | "none" => return self.sum_ctor(&es, expected, &hn, span),
-                        "soa" | "aos" => return self.alloc_expr(form, &es, span),
-                        "&&" | "||" => return self.logic_expr(&es, &hn, span),
-                        "not" => {
-                            if es.len() != 2 {
-                                return Err(err("E012", span, "arity", "not needs one operand".to_string()));
-                            }
-                            let bt = bool_ty(self.ctx);
-                            let (v, t) = self.expr(es[1], Some(bt))?;
-                            let v = self.unify(bt, v, t, es[1])?;
-                            let z = self.int_const(0, bt);
-                            let r = self.val(Op::Cmp { op: CmpOp::Eq, a: v, b: z }, bt);
-                            return Ok((r, bt));
-                        }
-                        _ => {}
+                Head::Fence => {
+                    if es.len() > 2 {
+                        return Err(err("E012", span, "arity", "fence takes at most one mode argument".to_string()));
                     }
-                    if hn == "shl" || hn == "lsr" || hn == "asr" || hn == "and" || hn == "or" || hn == "xor" || hn == "+" || hn == "-" || hn == "*" || hn == "/" || hn == "+%" || hn == "-%" || hn == "*%" || hn == "+|" || hn == "-|" || hn == "*|" {
-                        return self.binop_expr(&es, &hn, span);
-                    }
-                    if hn == "<" || hn == ">" || hn == "<=" || hn == ">=" || hn == "=" || hn == "!=" {
-                        return self.cmp_expr(&es, &hn, span);
-                    }
-                    if let Some(si) = self.fn_index.get(&hs.0).copied() {
-                        return self.call_expr(&es, si, span);
-                    }
-                    if let Some(sty) = find_struct(self.ctx, hs) {
-                        return self.ctor_expr(form, sty, span);
-                    }
-                    if let Some(ci) = self.consts.iter().find(|c| c.name == hs).cloned() {
-                        if es.len() == 2 {
-                            return self.const_index(&ci, es[1], span);
+                    if es.len() == 2 {
+                        let ok = self.ctx.sym_of(es[1]).map_or(false, |s| matches!(self.ctx.sym_name(s), "acq" | "rel" | "seq"));
+                        if !ok {
+                            return Err(err("E104", span, "bad-form", "fence mode must be acq, rel, or seq".to_string()));
                         }
-                        return Err(err("E015", span, "type", "constant is not callable".to_string()));
                     }
-                    if let Some(l) = self.lookup(hs) {
-                        if matches!(self.ctx.types[l.ty.0 as usize], TypeInfo::Soa { .. } | TypeInfo::Aos { .. } | TypeInfo::Fixed { .. } | TypeInfo::Slice { .. }) {
-                            if es.len() != 2 {
-                                return Err(err("E012", span, "arity", "index needs one index".to_string()));
-                            }
-                            return self.index_expr(es[0], es[1], span);
-                        }
-                        return Err(err("E015", span, "type", format!("{} is not callable", hn)));
-                    }
-                    return Err(err("E010", span, "undefined", format!("undefined function {}", hn)));
+                    self.stmt_op(Op::Fence);
+                    let ut = unit_ty();
+                    return Ok((self.zero_val(ut, span)?, ut));
                 }
-                let (hv, ht) = self.expr(es[0], None)?;
-                if matches!(self.ctx.types[ht.0 as usize], TypeInfo::Soa { .. } | TypeInfo::Aos { .. } | TypeInfo::Fixed { .. } | TypeInfo::Slice { .. }) {
+                Head::Return => {
+                    if es.len() != 2 {
+                        return Err(err("E012", span, "arity", "return needs one expression".to_string()));
+                    }
+                    let (v, t) = self.expr(es[1], Some(self.ret_ty))?;
+                    let v = self.unify(self.ret_ty, v, t, es[1])?;
+                    self.emit_ret(v, span)?;
+                    self.ensure();
+                    let dv = self.zero_val(self.ret_ty, span)?;
+                    return Ok((dv, self.ret_ty));
+                }
+                Head::For => return self.for_expr(es, span),
+                Head::MatchKw => return self.match_expr(es, expected, form),
+                Head::As => return self.cast_expr(es, span),
+                Head::Get => return self.get_expr(es, span),
+                Head::Len => return self.len_expr(es, span),
+                Head::Slice => return self.slice_expr(es, span),
+                Head::Asm => {
+                    if !self.has_sys {
+                        return Err(err("E006", span, "raw-without-sys", "asm requires a ~sys parameter in scope".to_string()));
+                    }
+                    let ut = unit_ty();
+                    return Ok((self.zero_val(ut, span)?, ut));
+                }
+                Head::Comptime => return Err(err("E104", span, "bad-form", "comptime reflection is a Stage-0 facility".to_string())),
+                Head::Meta => return Err(err("E104", span, "bad-form", "meta inside Stage-1 body".to_string())),
+                Head::FnKw => return Err(err("E104", span, "bad-form", "Stage-1 closures unsupported in M1".to_string())),
+                Head::Check => return Err(err("E104", span, "bad-form", "check is a top-level form".to_string())),
+                Head::SumCtor => { let hn = self.ctx.sym_name(hs).to_string(); return self.sum_ctor(es, expected, &hn, span); }
+                Head::SoaAos => return self.alloc_expr(form, es, span),
+                Head::Logic => { let hn = self.ctx.sym_name(hs).to_string(); return self.logic_expr(es, &hn, span); }
+                Head::Not => {
+                    if es.len() != 2 {
+                        return Err(err("E012", span, "arity", "not needs one operand".to_string()));
+                    }
+                    let bt = bool_ty(self.ctx);
+                    let (v, t) = self.expr(es[1], Some(bt))?;
+                    let v = self.unify(bt, v, t, es[1])?;
+                    let z = self.int_const(0, bt);
+                    let r = self.val(Op::Cmp { op: CmpOp::Eq, a: v, b: z }, bt);
+                    return Ok((r, bt));
+                }
+                Head::Binop => { let hn = self.ctx.sym_name(hs).to_string(); return self.binop_expr(es, &hn, span); }
+                Head::Cmp => { let hn = self.ctx.sym_name(hs).to_string(); return self.cmp_expr(es, &hn, span); }
+                Head::Other => {}
+            }
+            if let Some(si) = self.fn_index.get(&hs.0).copied() {
+                return self.call_expr(es, si, span);
+            }
+            if let Some(sty) = find_struct(self.ctx, hs) {
+                return self.ctor_expr(form, sty, span);
+            }
+            if let Some(ci) = self.consts.iter().find(|c| c.name == hs).cloned() {
+                if es.len() == 2 {
+                    return self.const_index(&ci, es[1], span);
+                }
+                return Err(err("E015", span, "type", "constant is not callable".to_string()));
+            }
+            if let Some(l) = self.lookup(hs) {
+                if matches!(self.ctx.types[l.ty.0 as usize], TypeInfo::Soa { .. } | TypeInfo::Aos { .. } | TypeInfo::Fixed { .. } | TypeInfo::Slice { .. }) {
                     if es.len() != 2 {
                         return Err(err("E012", span, "arity", "index needs one index".to_string()));
                     }
-                    let elem = elem_of(self.ctx, ht, span)?;
-                    let (idx, len, _) = self.bounds_for(es[0], hv, ht, es[1])?;
-                    let v = self.val(Op::IndexLd { base: hv, idx, len }, elem);
-                    return Ok((v, elem));
+                    return self.index_expr(es[0], es[1], span);
                 }
-                Err(err("E015", span, "type", "expression is not callable".to_string()))
+                return Err(err("E015", span, "type", format!("{} is not callable", self.ctx.sym_name(hs))));
             }
-            _ => Err(err("E104", span, "bad-form", "Stage-0 form in Stage-1 code".to_string())),
+            return Err(err("E010", span, "undefined", format!("undefined function {}", self.ctx.sym_name(hs))));
         }
+        let (hv, ht) = self.expr(es[0], None)?;
+        if matches!(self.ctx.types[ht.0 as usize], TypeInfo::Soa { .. } | TypeInfo::Aos { .. } | TypeInfo::Fixed { .. } | TypeInfo::Slice { .. }) {
+            if es.len() != 2 {
+                return Err(err("E012", span, "arity", "index needs one index".to_string()));
+            }
+            let elem = elem_of(self.ctx, ht, span)?;
+            let (idx, len, _) = self.bounds_for(es[0], hv, ht, es[1])?;
+            let v = self.val(Op::IndexLd { base: hv, idx, len }, elem);
+            return Ok((v, elem));
+        }
+        Err(err("E015", span, "type", "expression is not callable".to_string()))
     }
     fn array_literal(&mut self, es: &[SexpId], expected: Option<TypeId>, span: SpanId) -> LResult<(SVal, TypeId)> {
         let (len, elem) = match expected {
@@ -2221,9 +2321,9 @@ impl<'a> FnCheck<'a> {
             TypeInfo::Fixed { len, elem } => (len, elem),
             _ => return Err(err("E017", span, "shape", "const index on non-array".to_string())),
         };
-        let v = match self.ctx.kind(idx_form).clone() {
-            SexpKind::Int(i) => i,
-            _ => {
+        let v = match self.ctx.int_of(idx_form) {
+            Some(i) => i,
+            None => {
                 // Variable index: materialise the whole const array, then
                 // bounds-checked IndexLd (len is the static array length).
                 let uty = usize_ty(self.ctx);
@@ -2629,7 +2729,7 @@ impl<'a> FnCheck<'a> {
             }
         }
         if self.ctx.head_sym(es[2]).map_or(false, |s| self.ctx.sym_name(s) == "len") {
-            let le = self.ctx.elems(es[2]);
+            let le = self.ctx.elems_ref(es[2]);
             if le.len() == 2 {
                 if let Some(arr) = self.ctx.sym_of(le[1]) {
                     self.narrow.push((ivar, LenKey::Arr(arr)));
@@ -2703,7 +2803,7 @@ impl<'a> FnCheck<'a> {
             if ae.is_empty() {
                 return Err(err("E104", self.ctx.span(*arm), "bad-form", "empty match arm".to_string()));
             }
-            let (idx_opt, wildcard): (Option<usize>, bool) = match self.ctx.kind(ae[0]).clone() {
+            let (idx_opt, wildcard): (Option<usize>, bool) = match self.ctx.kind(ae[0]) {
                 SexpKind::List(inner) if inner.is_empty() => {
                     match variants.iter().position(|v| *v == unit_ty()) {
                         Some(u) => (Some(u), false),
@@ -2711,8 +2811,8 @@ impl<'a> FnCheck<'a> {
                     }
                 }
                 SexpKind::Sym(s) => {
-                    let nm = self.ctx.sym_name(s).to_string();
-                    match nm.as_str() {
+                    let s = *s;
+                    match self.ctx.sym_name(s) {
                         "_" => (None, true),
                         "some" | "ok" => match variants.iter().position(|v| *v != unit_ty()) {
                             Some(u) => (Some(u), false),
@@ -2726,9 +2826,9 @@ impl<'a> FnCheck<'a> {
                             let u = variants.iter().position(|v| *v == unit_ty()).unwrap_or(n - 1);
                             (Some(u), false)
                         }
-                        _ => match variants.iter().position(|v| ty_name(self.ctx, *v) == nm) {
+                        _ => match variants.iter().position(|v| ty_name(self.ctx, *v) == self.ctx.sym_name(s)) {
                             Some(u) => (Some(u), false),
-                            None => return Err(err("E010", self.ctx.span(ae[0]), "undefined", format!("no variant {}", nm))),
+                            None => return Err(err("E010", self.ctx.span(ae[0]), "undefined", format!("no variant {}", self.ctx.sym_name(s)))),
                         },
                     }
                 }
@@ -3206,7 +3306,8 @@ impl<'a> FnCheck<'a> {
             } else {
                 let exp_ty = subst_ty(self, param.ty);
                 if is_mut_form {
-                    if let SexpKind::Mut(inner) = self.ctx.kind(aform).clone() {
+                    let inner_opt = match self.ctx.kind(aform) { SexpKind::Mut(x) => Some(*x), _ => None };
+                    if let Some(inner) = inner_opt {
                         let (v0, t0) = self.expr(inner, Some(exp_ty))?;
                         self.unify(exp_ty, v0, t0, aform)?
                     } else {

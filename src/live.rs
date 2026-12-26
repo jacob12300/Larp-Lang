@@ -215,7 +215,7 @@ impl LiveRuntime {
             if !is_fn {
                 continue;
             }
-            let es = ctx.elems(*f);
+            let es = ctx.elems_ref(*f);
             if es.len() < 2 {
                 continue;
             }
@@ -318,7 +318,7 @@ impl LiveRuntime {
         if !is_fn {
             return Err(live_err(&self.file, "patch form must be a (fn name ...) definition"));
         }
-        let es = pctx.elems(pf);
+        let es = pctx.elems_ref(pf);
         let target = match es.get(1).and_then(|s| pctx.sym_of(*s)) {
             Some(s) => pctx.sym_name(s).to_string(),
             None => return Err(live_err(&self.file, "patch fn form needs a name")),

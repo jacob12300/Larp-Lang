@@ -264,7 +264,17 @@ fn loop_depths(f: &IrFn, order: &[usize]) -> Vec<u32> {
     depth
 }
 
+/// Accumulated register-allocation nanoseconds (`--timings`).
+pub static REGALLOC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn allocate(f: &IrFn, vc: &VarClass, set: &RegSet) -> AllocOut {
+    let t = std::time::Instant::now();
+    let out = allocate_inner(f, vc, set);
+    REGALLOC_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    out
+}
+
+fn allocate_inner(f: &IrFn, vc: &VarClass, set: &RegSet) -> AllocOut {
     let nblk = f.blocks.len();
     let nslots = vc.n_slots;
     let nvars = vc.float.len();

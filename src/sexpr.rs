@@ -35,9 +35,13 @@ impl Ctx {
         self.sexps[id.0 as usize].span
     }
     pub fn elems(&self, id: SexpId) -> Vec<SexpId> {
+        self.elems_ref(id).to_vec()
+    }
+    /// Zero-allocation twin of `elems` for read-only traversal.
+    pub fn elems_ref(&self, id: SexpId) -> &[SexpId] {
         match self.kind(id) {
-            SexpKind::List(e) | SexpKind::Bracket(e) | SexpKind::Splice1(e) => e.clone(),
-            _ => Vec::new(),
+            SexpKind::List(e) | SexpKind::Bracket(e) | SexpKind::Splice1(e) => e,
+            _ => &[],
         }
     }
     pub fn sym_of(&self, id: SexpId) -> Option<SymId> {
@@ -46,8 +50,14 @@ impl Ctx {
             _ => None,
         }
     }
+    pub fn int_of(&self, id: SexpId) -> Option<i64> {
+        match self.kind(id) {
+            SexpKind::Int(v) => Some(*v),
+            _ => None,
+        }
+    }
     pub fn head_sym(&self, id: SexpId) -> Option<SymId> {
-        self.elems(id).first().and_then(|h| self.sym_of(*h))
+        self.elems_ref(id).first().and_then(|h| self.sym_of(*h))
     }
 }
 
@@ -384,31 +394,39 @@ impl<'a> P<'a> {
                 _ => break,
             }
         }
-        let tok_owned = self.src[start..self.i].to_string();
-        let clean: String = tok_owned.chars().filter(|c| *c != '_').collect();
-        let (neg, mag) = if let Some(r) = clean.strip_prefix('-') {
-            (true, r)
+        // Parse straight from the source slice; only `_`-grouped
+        // tokens need a cleaned copy (and failures an owned message).
+        fn num_value(s: &str) -> Result<SexpKind, ()> {
+            let (neg, mag) = if let Some(r) = s.strip_prefix('-') {
+                (true, r)
+            } else {
+                (false, s.strip_prefix('+').unwrap_or(s))
+            };
+            if let Some(hex) = mag.strip_prefix("0x").or_else(|| mag.strip_prefix("0X")) {
+                return i64::from_str_radix(hex, 16).map(|v| SexpKind::Int(if neg { -v } else { v })).map_err(|_| ());
+            }
+            if s.contains('.') || s.contains('e') || s.contains('E') {
+                return s.parse::<f64>().map(SexpKind::Float).map_err(|_| ());
+            }
+            match s.parse::<i64>() {
+                Ok(v) => Ok(SexpKind::Int(v)),
+                Err(_) => s.parse::<f64>().map(SexpKind::Float).map_err(|_| ()),
+            }
+        }
+        let tok = &self.src[start..self.i];
+        let owned: String;
+        let text: &str = if tok.contains('_') {
+            owned = tok.chars().filter(|c| *c != '_').collect();
+            &owned
         } else {
-            (false, clean.strip_prefix('+').unwrap_or(&clean))
+            tok
         };
-        if let Some(hex) = mag.strip_prefix("0x").or_else(|| mag.strip_prefix("0X")) {
-            return match i64::from_str_radix(hex, 16) {
-                Ok(v) => Ok(self.node(SexpKind::Int(if neg { -v } else { v }), start, self.i)),
-                Err(_) => Err(self.err("E005", "bad-number", start, self.i, format!("bad number {}", tok_owned))),
-            };
-        }
-        if clean.contains('.') || clean.contains('e') || clean.contains('E') {
-            return match clean.parse::<f64>() {
-                Ok(v) => Ok(self.node(SexpKind::Float(v), start, self.i)),
-                Err(_) => Err(self.err("E005", "bad-number", start, self.i, format!("bad number {}", tok_owned))),
-            };
-        }
-        match clean.parse::<i64>() {
-            Ok(v) => Ok(self.node(SexpKind::Int(v), start, self.i)),
-            Err(_) => match clean.parse::<f64>() {
-                Ok(v) => Ok(self.node(SexpKind::Float(v), start, self.i)),
-                Err(_) => Err(self.err("E005", "bad-number", start, self.i, format!("bad number {}", tok_owned))),
-            },
+        match num_value(text) {
+            Ok(kind) => Ok(self.node(kind, start, self.i)),
+            Err(()) => {
+                let m = format!("bad number {}", tok);
+                Err(self.err("E005", "bad-number", start, self.i, m))
+            }
         }
     }
     fn symbol(&mut self, start: usize) -> LResult<SexpId> {

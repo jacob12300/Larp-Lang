@@ -38,6 +38,38 @@ struct Opts {
     no_opt: bool,
     target: Option<String>,
     with_eval: bool,
+    timings: bool,
+}
+
+/// Peak RSS (VmHWM) in MB from /proc/self/status; 0.0 if unavailable.
+fn vm_hwm_mb() -> f64 {
+    if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                let kb: f64 = rest.trim().trim_end_matches(" kB").trim().parse().unwrap_or(0.0);
+                return kb / 1024.0;
+            }
+        }
+    }
+    0.0
+}
+
+/// Print per-phase build timings to stderr (see `larp build --timings`).
+fn print_timings(when: bool, parse: std::time::Duration, opt: std::time::Duration, emit: std::time::Duration, write: std::time::Duration, total: std::time::Duration) {
+    if !when {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let ms = |ns: u64| ns as f64 / 1e6;
+    eprintln!("timing parse {:.2}ms", parse.as_secs_f64() * 1e3);
+    eprintln!("timing expand {:.2}ms", ms(larp::check::EXPAND_NS.load(Relaxed)));
+    eprintln!("timing check {:.2}ms", ms(larp::check::CHECK_NS.load(Relaxed)));
+    eprintln!("timing ir {:.2}ms", ms(larp::check::IR_NS.load(Relaxed)));
+    eprintln!("timing opt {:.2}ms", opt.as_secs_f64() * 1e3);
+    eprintln!("timing regalloc {:.2}ms", ms(larp::regalloc::REGALLOC_NS.load(Relaxed)));
+    eprintln!("timing emit {:.2}ms", emit.as_secs_f64() * 1e3);
+    eprintln!("timing write {:.2}ms", write.as_secs_f64() * 1e3);
+    eprintln!("timing total {:.2}ms rss {:.1}MB", total.as_secs_f64() * 1e3, vm_hwm_mb());
 }
 
 fn main() {
@@ -58,7 +90,7 @@ fn main() {
     if !matches!(cmd.as_str(), "parse" | "fmt" | "expand" | "eval" | "check" | "emit-c" | "build" | "run") {
         usage();
     }
-    let mut opts = Opts { out: None, freestanding: false, entry: None, emit_c_flag: false, native: false, no_opt: false, target: None, with_eval: false };
+    let mut opts = Opts { out: None, freestanding: false, entry: None, emit_c_flag: false, native: false, no_opt: false, target: None, with_eval: false, timings: false };
     let mut path: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
@@ -92,6 +124,7 @@ fn main() {
             "--no-opt" => opts.no_opt = true,
             "--opt" => opts.no_opt = false,
             "--with-eval" => opts.with_eval = true,
+            "--timings" => opts.timings = true,
             "--target" => {
                 i += 1;
                 if i >= args.len() {
@@ -116,6 +149,7 @@ fn main() {
         Some(p) => p,
         None => usage(),
     };
+    let t_all = std::time::Instant::now();
     let mut src = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) => fail(format!("ERR|E000|{}:0:0|io|{}", path, sanitize(&e.to_string()))),
@@ -126,10 +160,15 @@ fn main() {
         src.push('\n');
     }
     let mut ctx = Ctx::new();
+    for a in [&larp::check::EXPAND_NS, &larp::check::CHECK_NS, &larp::check::IR_NS, &larp::regalloc::REGALLOC_NS] {
+        a.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    let t_parse = std::time::Instant::now();
     let forms = match sexpr::parse_file(&mut ctx, &path, &src) {
         Ok(f) => f,
         Err(e) => fail(e.line(&ctx)),
     };
+    let parse_dur = t_parse.elapsed();
     match cmd.as_str() {
         "parse" => println!("ok {}", forms.len()),
         "fmt" => {
@@ -179,11 +218,21 @@ fn main() {
                 Err(e) => fail(e.line(&ctx)),
             };
             if opts.emit_c_flag {
-                print!("{}", emit_c::emit(&ctx, &module));
+                let t_e = std::time::Instant::now();
+                let c_src = emit_c::emit(&ctx, &module);
+                let emit_dur = t_e.elapsed();
+                print!("{}", c_src);
+                print_timings(opts.timings, parse_dur, std::time::Duration::ZERO, emit_dur, std::time::Duration::ZERO, t_all.elapsed());
                 return;
             }
+            // Lowering is done; opt/regalloc/emit never read the
+            // Stage-0 stores, so free them before optimising.
+            ctx.drop_frontend_stores();
+            let mut opt_dur = std::time::Duration::ZERO;
             if !opts.no_opt {
+                let t_o = std::time::Instant::now();
                 opt::optimize_module(&ctx, &mut module);
+                opt_dur = t_o.elapsed();
             }
             let entry = opts.entry.clone().unwrap_or_else(|| {
                 if opts.freestanding {
@@ -208,6 +257,8 @@ fn main() {
                 Some(other) => fail(format!("ERR|E000|{}:0:0|usage|unknown --target {} (supported: linux-x64, win-x64, linux-arm64, win-arm64, mac-arm64)", path, other)),
             };
             let is_win = matches!(target, Target::WinX64 | Target::WinArm64);
+            let t_write0 = std::time::Instant::now();
+            let emit_dur: std::time::Duration;
             let bytes = match target {
                 Target::LinuxX64 | Target::WinX64 => {
                     let abi = if matches!(target, Target::WinX64) {
@@ -215,10 +266,12 @@ fn main() {
                     } else {
                         larp::regalloc::Abi::SysV
                     };
+                    let t_e = std::time::Instant::now();
                     let (obj, _stats) = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding, !opts.no_opt, abi) {
                         Ok(o) => o,
                         Err(e) => fail(e.line(&ctx)),
                     };
+                    emit_dur = t_e.elapsed();
                     if matches!(target, Target::WinX64) {
                         larp::pe::write_pe(&obj)
                     } else {
@@ -231,10 +284,12 @@ fn main() {
                         Target::WinArm64 => larp::a64::A64Os::Windows,
                         _ => larp::a64::A64Os::Darwin,
                     };
+                    let t_e = std::time::Instant::now();
                     let (obj, _stats) = match larp::a64::compile_aarch64_entry(&ctx, &module, &entry, os, !opts.no_opt) {
                         Ok(o) => o,
                         Err(e) => fail(e.line(&ctx)),
                     };
+                    emit_dur = t_e.elapsed();
                     match os {
                         larp::a64::A64Os::Linux => elf::assemble_arch(&obj, opts.freestanding, 183),
                         larp::a64::A64Os::Windows => larp::pe::write_pe_aarch64(&obj),
@@ -257,6 +312,8 @@ fn main() {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o755));
             }
+            let write_dur = t_write0.elapsed() - emit_dur;
+            print_timings(opts.timings, parse_dur, opt_dur, emit_dur, write_dur, t_all.elapsed());
         }
         "run" => {
             let mut fuel = Fuel::default();

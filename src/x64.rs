@@ -249,6 +249,31 @@ fn mov_m_r(e: &mut Enc, m: &Mem, s: u8) {
     e.e1(0x89);
     e.modrm(s, m);
 }
+/// Store the low `sz` bytes (1/2/4/8) of `s` to memory. With `sz < 8`
+/// a REX byte is emitted only when the operands need one, so byte
+/// stores of registers 4..8 would need care; the sole caller uses S2.
+fn mov_m_r_sz(e: &mut Enc, m: &Mem, s: u8, sz: u32) {
+    match sz {
+        8 => {
+            rex_rr(e, true, s, m);
+            e.e1(0x89);
+        }
+        4 => {
+            rex_rr(e, false, s, m);
+            e.e1(0x89);
+        }
+        2 => {
+            e.e1(0x66);
+            rex_rr(e, false, s, m);
+            e.e1(0x89);
+        }
+        _ => {
+            rex_rr(e, false, s, m);
+            e.e1(0x88);
+        }
+    }
+    e.modrm(s, m);
+}
 fn lea(e: &mut Enc, d: u8, m: &Mem) {
     rex_rr(e, true, d, m);
     e.e1(0x8D);
@@ -1142,6 +1167,30 @@ impl<'a> FnGen<'a> {
             return;
         }
         self.var_ptr(v, S1);
+        if size <= 64 {
+            // Direct zero stores: rep stosb costs ~20+ cycles even for
+            // the small struct temps that dominate scalar loops.
+            mov_r_imm32z(self.enc, S2, 0);
+            if size >= 8 {
+                mov_m_r_sz(self.enc, &Mem::Off(S1, 0), S2, 8);
+                if size > 8 {
+                    mov_m_r_sz(self.enc, &Mem::Off(S1, (size - 8) as i32), S2, 8);
+                }
+            } else if size >= 4 {
+                mov_m_r_sz(self.enc, &Mem::Off(S1, 0), S2, 4);
+                if size > 4 {
+                    mov_m_r_sz(self.enc, &Mem::Off(S1, (size - 4) as i32), S2, 4);
+                }
+            } else if size == 3 {
+                mov_m_r_sz(self.enc, &Mem::Off(S1, 0), S2, 2);
+                mov_m_r_sz(self.enc, &Mem::Off(S1, 2), S2, 1);
+            } else if size == 2 {
+                mov_m_r_sz(self.enc, &Mem::Off(S1, 0), S2, 2);
+            } else {
+                mov_m_r_sz(self.enc, &Mem::Off(S1, 0), S2, 1);
+            }
+            return;
+        }
         memset_regs(self.enc, S1, size);
     }
 
@@ -3131,19 +3180,31 @@ impl<'a> FnGen<'a> {
 // SSE2 vectorization of unit-stride float SoA `for` loops (M3)
 // ---------------------------------------------------------------------------
 
+/// A loop-invariant SoA base for packed-loop codegen: a slot (whose
+/// home is reloaded on vector-loop entry) or a dominating Alloc value
+/// (a `(soa n T)` local) whose home holds the header pointer.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum BaseSrc {
+    Slot(u32),
+    Val(ValId),
+}
+
 #[derive(Clone)]
 pub(crate) enum VExpr {
-    Field { slot: u32, col: usize },
-    Scalar { slot: u32 },
+    Field { base: BaseSrc, col: usize },
+    Scalar { base: BaseSrc },
     InvSlot(u32),
     InvVal(ValId),
     ConstF(f64),
+    /// `(as ivar f32)` induction cast: lanes are ivar+0..lanes as f32.
+    /// Only planned for bits==32; entry guards bound <= i32::MAX.
+    IvarCast { slot: u32 },
     Alu { op: AluOp, l: Box<VExpr>, r: Box<VExpr> },
 }
 
 #[derive(Clone)]
 pub(crate) struct VGroup {
-    pub(crate) dest_slot: u32,
+    pub(crate) dest_base: BaseSrc,
     pub(crate) dest_col: usize,
     pub(crate) expr: VExpr,
 }
@@ -3156,6 +3217,17 @@ pub(crate) struct SimdPlan {
     pub(crate) bits: u32,
     pub(crate) end_block: usize,
     pub(crate) groups: Vec<VGroup>,
+    /// True when any group evaluates an ivar->f32 cast (needs the
+    /// bound <= i32::MAX entry guard for cvtdq2ps signed lanes).
+    pub(crate) ivar_cast: bool,
+}
+
+fn vexpr_has_ivarcast(e: &VExpr) -> bool {
+    match e {
+        VExpr::IvarCast { .. } => true,
+        VExpr::Alu { l, r, .. } => vexpr_has_ivarcast(l) || vexpr_has_ivarcast(r),
+        _ => false,
+    }
 }
 
 pub(crate) fn detect_simd(ctx: &Ctx, ir: &IrFn) -> std::collections::HashMap<usize, SimdPlan> {
@@ -3223,7 +3295,7 @@ fn plan_body<'x>(
     ctx: &Ctx,
     ir: &IrFn,
     body: usize,
-    _header: usize,
+    header: usize,
     end: usize,
     ivar_slot: u32,
     bound: ValId,
@@ -3310,12 +3382,30 @@ fn plan_body<'x>(
         v
     };
     let is_idx = |v: ValId| -> bool { load_slot_of(resolve(v)) == Some(ivar_slot) || load_slot_of(v) == Some(ivar_slot) };
+    // Loop-invariant SoA base: a slot load, or a dominating Alloc
+    // (`(soa n T)` local) whose home holds the header pointer.
+    // Allocations in the header/body re-run per pass and are rejected.
+    let base_src_of = |v: ValId| -> Option<BaseSrc> {
+        if let Some(s) = load_slot_of(v) {
+            return Some(BaseSrc::Slot(s));
+        }
+        if matches!(defop(v), Some(Op::Alloc { .. })) {
+            if let Some(db) = defblock(v) {
+                if db != body && db != header {
+                    return Some(BaseSrc::Val(v));
+                }
+            }
+        }
+        None
+    };
     // elem_loads[res] = base val (Load of SoA slot)
     let mut elem_loads: std::collections::HashMap<ValId, ValId> = std::collections::HashMap::new();
     let mut field_obj_used: std::collections::HashSet<ValId> = std::collections::HashSet::new();
     let mut fieldst_obj_used: std::collections::HashSet<ValId> = std::collections::HashSet::new();
     let mut field_loads: std::collections::HashMap<ValId, (ValId, u32, usize)> = std::collections::HashMap::new();
     let mut alu_defs: std::collections::HashMap<ValId, (AluOp, ValId, ValId)> = std::collections::HashMap::new();
+    // ivar -> f32 casts usable as packed induction values.
+    let mut cast_defs: std::collections::HashSet<ValId> = std::collections::HashSet::new();
     let mut chains: std::collections::HashMap<ValId, (ValId, Vec<(u32, ValId)>)> = std::collections::HashMap::new();
     let mut groups_raw: Vec<(ValId, Vec<(u32, ValId)>)> = Vec::new(); // (dest base val, [(field|u32::MAX, exprval)])
     let mut leaf_bits: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -3343,8 +3433,7 @@ fn plan_body<'x>(
                     return None;
                 }
                 let base_r = resolve(*base);
-                let slot = load_slot_of(base_r)?;
-                let _ = slot;
+                base_src_of(base_r)?;
                 let (_, elem, tight) = soa_of_base(base_r)?;
                 let _ = tight;
                 let r = ins.res?;
@@ -3413,10 +3502,10 @@ fn plan_body<'x>(
                     return None;
                 }
                 let base_r = resolve(*base);
-                let dest_slot = load_slot_of(base_r)?;
+                let dest_base = base_src_of(base_r)?;
                 let val_r = resolve(*val);
                 if let Some((root_base, fields)) = chains.get(&val_r).cloned() {
-                    if load_slot_of(root_base) != Some(dest_slot) {
+                    if base_src_of(root_base) != Some(dest_base) {
                         return None;
                     }
                     groups_raw.push((base_r, fields));
@@ -3434,6 +3523,27 @@ fn plan_body<'x>(
                     leaf_bits.insert(si.bits);
                     groups_raw.push((base_r, vec![(u32::MAX, val_r)]));
                 }
+            }
+            Op::Cast { a, to } => {
+                // Only ivar -> f32 (packed induction); anything else,
+                // including f64 casts, keeps the loop scalar.
+                let r = ins.res?;
+                let si = scalar_of(ctx, *to)?;
+                if !si.float || si.bits != 32 {
+                    return None;
+                }
+                let mut av = *a;
+                for _ in 0..8 {
+                    match defop(av) {
+                        Some(Op::Copy(x)) => av = *x,
+                        _ => break,
+                    }
+                }
+                if load_slot_of(resolve(av)) != Some(ivar_slot) {
+                    return None;
+                }
+                leaf_bits.insert(32);
+                cast_defs.insert(r);
             }
             _ => return None,
         }
@@ -3460,9 +3570,11 @@ fn plan_body<'x>(
         defop: &dyn Fn(ValId) -> Option<&'x Op>,
         defblock: &dyn Fn(ValId) -> Option<usize>,
         load_slot_of: &dyn Fn(ValId) -> Option<u32>,
+        base_src_of: &dyn Fn(ValId) -> Option<BaseSrc>,
         field_loads: &std::collections::HashMap<ValId, (ValId, u32, usize)>,
         elem_loads: &std::collections::HashMap<ValId, ValId>,
         alu_defs: &std::collections::HashMap<ValId, (AluOp, ValId, ValId)>,
+        cast_defs: &std::collections::HashSet<ValId>,
         stored_var_slots: &std::collections::HashSet<u32>,
         used_alu: &mut std::collections::HashSet<ValId>,
         used_field: &mut std::collections::HashSet<ValId>,
@@ -3473,25 +3585,28 @@ fn plan_body<'x>(
             return None;
         }
         let v = v0;
+        if cast_defs.contains(&v) {
+            return Some(VExpr::IvarCast { slot: ivar_slot });
+        }
         if let Some((base, _f, col)) = field_loads.get(&v) {
             used_field.insert(v);
-            let slot = load_slot_of(*base)?;
-            return Some(VExpr::Field { slot, col: *col });
+            let bs = base_src_of(*base)?;
+            return Some(VExpr::Field { base: bs, col: *col });
         }
         if elem_loads.contains_key(&v) {
             // Scalar float element load.
             let rty = ir.vals[v.0 as usize];
             if scalar_of(ctx, rty).map_or(false, |s| s.float && s.bits == bits) {
                 used_scalar.insert(v);
-                let slot = load_slot_of(elem_loads[&v])?;
-                return Some(VExpr::Scalar { slot });
+                let bs = base_src_of(elem_loads[&v])?;
+                return Some(VExpr::Scalar { base: bs });
             }
             return None;
         }
         if let Some((op, a, b)) = alu_defs.get(&v).cloned() {
             used_alu.insert(v);
-            let l = expr_of(ctx, ir, body, ivar_slot, bits, a, defop, defblock, load_slot_of, field_loads, elem_loads, alu_defs, stored_var_slots, used_alu, used_field, used_scalar, depth + 1)?;
-            let r = expr_of(ctx, ir, body, ivar_slot, bits, b, defop, defblock, load_slot_of, field_loads, elem_loads, alu_defs, stored_var_slots, used_alu, used_field, used_scalar, depth + 1)?;
+            let l = expr_of(ctx, ir, body, ivar_slot, bits, a, defop, defblock, load_slot_of, base_src_of, field_loads, elem_loads, alu_defs, cast_defs, stored_var_slots, used_alu, used_field, used_scalar, depth + 1)?;
+            let r = expr_of(ctx, ir, body, ivar_slot, bits, b, defop, defblock, load_slot_of, base_src_of, field_loads, elem_loads, alu_defs, cast_defs, stored_var_slots, used_alu, used_field, used_scalar, depth + 1)?;
             return Some(VExpr::Alu { op, l: Box::new(l), r: Box::new(r) });
         }
         match defop(v)? {
@@ -3505,7 +3620,7 @@ fn plan_body<'x>(
                 }
                 Some(VExpr::InvSlot(*s))
             }
-            Op::Copy(a) => expr_of(ctx, ir, body, ivar_slot, bits, *a, defop, defblock, load_slot_of, field_loads, elem_loads, alu_defs, stored_var_slots, used_alu, used_field, used_scalar, depth + 1),
+            Op::Copy(a) => expr_of(ctx, ir, body, ivar_slot, bits, *a, defop, defblock, load_slot_of, base_src_of, field_loads, elem_loads, alu_defs, cast_defs, stored_var_slots, used_alu, used_field, used_scalar, depth + 1),
             _ => {
                 if defblock(v).map_or(false, |b| b != body) {
                     Some(VExpr::InvVal(v))
@@ -3516,9 +3631,9 @@ fn plan_body<'x>(
         }
     }
     let mut groups: Vec<VGroup> = Vec::new();
-    let mut dest_seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+    let mut dest_seen: std::collections::HashSet<(BaseSrc, u32)> = std::collections::HashSet::new();
     for (dest_base, fields) in &groups_raw {
-        let dest_slot = load_slot_of(resolve(*dest_base))?;
+        let dest_base_src = base_src_of(resolve(*dest_base))?;
         // Dedup fields, last wins.
         let mut dedup: Vec<(u32, ValId)> = Vec::new();
         for (f, v) in fields {
@@ -3529,7 +3644,7 @@ fn plan_body<'x>(
             }
         }
         for (field, exprval) in dedup {
-            if !dest_seen.insert((dest_slot, field)) {
+            if !dest_seen.insert((dest_base_src, field)) {
                 return None;
             }
             let col = if field == u32::MAX {
@@ -3544,8 +3659,8 @@ fn plan_body<'x>(
                 let f = st.fields.get(field as usize)?;
                 st.fields.iter().filter(|x| !x.pad).position(|x| x.name == f.name)?
             };
-            let e = expr_of(ctx, ir, body, ivar_slot, bits, exprval, defop, defblock, load_slot_of, &field_loads, &elem_loads, &alu_defs, &stored_var_slots, &mut used_alu, &mut used_field, &mut used_scalar, 0)?;
-            groups.push(VGroup { dest_slot, dest_col: col, expr: e });
+            let e = expr_of(ctx, ir, body, ivar_slot, bits, exprval, defop, defblock, load_slot_of, &base_src_of, &field_loads, &elem_loads, &alu_defs, &cast_defs, &stored_var_slots, &mut used_alu, &mut used_field, &mut used_scalar, 0)?;
+            groups.push(VGroup { dest_base: dest_base_src, dest_col: col, expr: e });
         }
         // Mark chain roots: find chains whose root matches any of these dest stores.
         for (cres, (root, _)) in &chains {
@@ -3573,6 +3688,7 @@ fn plan_body<'x>(
     if groups.is_empty() {
         return None;
     }
+    let ivar_cast = groups.iter().any(|g| vexpr_has_ivarcast(&g.expr));
     Some(SimdPlan {
         ivar_slot,
         bound,
@@ -3580,20 +3696,28 @@ fn plan_body<'x>(
         bits,
         end_block: end,
         groups,
+        ivar_cast,
     })
 }
 
 impl<'a> FnGen<'a> {
-    fn simd_colptr(&mut self, slot: u32, col: usize) {
-        // Base is a slot (loaded fresh here): body-local Load results
-        // would be uninitialized on vector-loop entry.
-        self.load_gpr(self.slot_var(slot), S1);
+    fn simd_colptr(&mut self, base: BaseSrc, col: usize) {
+        // Slot bases are loaded fresh here (body-local Load results
+        // would be uninitialized on vector-loop entry); Val bases are
+        // dominating Allocs whose homes hold the header pointer.
+        match base {
+            BaseSrc::Slot(s) => self.load_gpr(self.slot_var(s), S1),
+            BaseSrc::Val(v) => self.load_gpr(self.val_var(v), S1),
+        }
         mov_r_m(self.enc, S2, &Mem::Off(S1, (8 + 8 * col) as i32));
     }
 
-    fn simd_load_packed(&mut self, dst: u8, slot: u32, col: usize, bits: u32, ivar_slot: u32) {
-        self.simd_colptr(slot, col);
-        push_r(self.enc, RCX);
+    // RCX is the packed index register. It is allocatable, so the
+    // vector-cycle wrapper in gen_simd_entry preserves it once around
+    // the whole cycle; these helpers may clobber it freely (each one
+    // reloads ivar into RCX itself).
+    fn simd_load_packed(&mut self, dst: u8, base: BaseSrc, col: usize, bits: u32, ivar_slot: u32) {
+        self.simd_colptr(base, col);
         self.load_gpr(self.slot_var(ivar_slot), RCX);
         let m = Mem::Idx { base: S2, index: RCX, scale: (bits / 8) as u8, disp: 0 };
         if bits == 32 {
@@ -3601,12 +3725,10 @@ impl<'a> FnGen<'a> {
         } else {
             sse_op(self.enc, 0x66, 0x10, dst, &m, false); // movupd
         }
-        pop_r(self.enc, RCX);
     }
 
-    fn simd_store_packed(&mut self, src: u8, slot: u32, col: usize, bits: u32, ivar_slot: u32) {
-        self.simd_colptr(slot, col);
-        push_r(self.enc, RCX);
+    fn simd_store_packed(&mut self, src: u8, base: BaseSrc, col: usize, bits: u32, ivar_slot: u32) {
+        self.simd_colptr(base, col);
         self.load_gpr(self.slot_var(ivar_slot), RCX);
         let m = Mem::Idx { base: S2, index: RCX, scale: (bits / 8) as u8, disp: 0 };
         if bits == 32 {
@@ -3614,7 +3736,6 @@ impl<'a> FnGen<'a> {
         } else {
             sse_op(self.enc, 0x66, 0x11, src, &m, false); // movupd
         }
-        pop_r(self.enc, RCX);
     }
 
     fn simd_broadcast(&mut self, dst: u8, bits: u32) {
@@ -3628,11 +3749,11 @@ impl<'a> FnGen<'a> {
 
     fn simd_expr(&mut self, e: &VExpr, dst: u8, tmp: u8, plan: &SimdPlan) {
         match e {
-            VExpr::Field { slot, col } => {
-                self.simd_load_packed(dst, *slot, *col, plan.bits, plan.ivar_slot);
+            VExpr::Field { base, col } => {
+                self.simd_load_packed(dst, *base, *col, plan.bits, plan.ivar_slot);
             }
-            VExpr::Scalar { slot } => {
-                self.simd_load_packed(dst, *slot, 0, plan.bits, plan.ivar_slot);
+            VExpr::Scalar { base } => {
+                self.simd_load_packed(dst, *base, 0, plan.bits, plan.ivar_slot);
             }
             VExpr::InvSlot(s) => {
                 self.load_xmm(self.slot_var(*s), dst);
@@ -3652,21 +3773,46 @@ impl<'a> FnGen<'a> {
                 }
                 self.simd_broadcast(dst, plan.bits);
             }
+            VExpr::IvarCast { slot } => {
+                // dst = [i, i+1, i+2, i+3] as f32 (bits==32 only; the
+                // entry guard keeps every lane inside i32 range so
+                // cvtdq2ps matches the scalar unsigned conversion).
+                debug_assert_eq!(plan.bits, 32);
+                mov_r_imm64(self.enc, S1, 0x0000_0001_0000_0000);
+                movq_xmm_r(self.enc, tmp, S1); // tmp = [0,1,0,0]
+                mov_r_imm64(self.enc, S1, 0x0000_0003_0000_0002);
+                movq_xmm_r(self.enc, dst, S1); // dst = [2,3,0,0]
+                sse_op(self.enc, 0x66, 0x62, tmp, &Mem::Reg(dst), false); // punpckldq tmp,[2,3,0,0] -> [0,1,2,3]
+                self.load_gpr(self.slot_var(*slot), S1);
+                movd_xmm_r32(self.enc, dst, S1);
+                self.simd_broadcast(dst, 32); // [i,i,i,i]
+                sse_op(self.enc, 0x66, 0xFE, dst, &Mem::Reg(tmp), false); // paddd
+                sse_op(self.enc, 0, 0x5B, dst, &Mem::Reg(dst), false); // cvtdq2ps
+            }
             VExpr::Alu { op, l, r } => {
-                self.simd_expr(l, dst, tmp, plan);
                 let (pre, opc) = match op {
                     AluOp::Add => (if plan.bits == 32 { 0 } else { 0x66 }, 0x58),
                     AluOp::Sub => (if plan.bits == 32 { 0 } else { 0x66 }, 0x5C),
                     AluOp::Mul => (if plan.bits == 32 { 0 } else { 0x66 }, 0x59),
                     _ => unreachable!(),
                 };
-                if matches!(**r, VExpr::Alu { .. }) {
+                let l_alu = matches!(**l, VExpr::Alu { .. });
+                let r_alu = matches!(**r, VExpr::Alu { .. });
+                if r_alu && !l_alu {
+                    // Compound right operand first (into tmp, dst still
+                    // free scratch), leaf left into dst: the old order
+                    // spilled the left operand to the stack here.
+                    self.simd_expr(r, tmp, dst, plan);
+                    self.simd_expr(l, dst, tmp, plan);
+                } else if l_alu && r_alu {
+                    self.simd_expr(l, dst, tmp, plan);
                     sub_rsp(self.enc, 16);
                     sse_op(self.enc, pre, 0x11, dst, &Mem::Off(RSP, 0), false);
                     self.simd_expr(r, tmp, dst, plan);
                     sse_op(self.enc, pre, 0x10, dst, &Mem::Off(RSP, 0), false);
                     add_rsp(self.enc, 16);
                 } else {
+                    self.simd_expr(l, dst, tmp, plan);
                     self.simd_expr(r, tmp, dst, plan);
                 }
                 sse_op(self.enc, pre, opc, dst, &Mem::Reg(tmp), false);
@@ -3679,18 +3825,27 @@ impl<'a> FnGen<'a> {
         let tail = self.enc.fresh_label();
         let end_label = format!("__fn{}_b{}", self.fidx, plan.end_block);
         let iv = self.slot_var(plan.ivar_slot);
+        // Preserve RCX (allocatable; the packed index register) once
+        // around the whole vector cycle instead of per leaf.
+        push_r(self.enc, RCX);
         // Vector loop condition: ivar + lanes <= bound (unsigned).
         self.enc.mark(&top);
         self.load_gpr(self.val_var(plan.bound), S1);
-        push_r(self.enc, RCX);
         self.load_gpr(iv, RCX);
         alu_r_imm8(self.enc, 0, RCX, plan.lanes as i8);
         cmp_rr(self.enc, RCX, S1);
-        pop_r(self.enc, RCX);
         self.enc.jcc(CC_A, &tail);
+        if plan.ivar_cast {
+            // cvtdq2ps treats lanes as signed: require bound <= i32::MAX
+            // so ivar+lane (all >= 0 here) converts identically to the
+            // scalar unsigned cast.
+            self.load_gpr(self.val_var(plan.bound), S1);
+            alu_r_imm32(self.enc, 7, S1, 0x7FFF_FFFF);
+            self.enc.jcc(CC_A, &tail);
+        }
         for g in &plan.groups.clone() {
             self.simd_expr(&g.expr, 14, 15, plan);
-            self.simd_store_packed(14, g.dest_slot, g.dest_col, plan.bits, plan.ivar_slot);
+            self.simd_store_packed(14, g.dest_base, g.dest_col, plan.bits, plan.ivar_slot);
         }
         self.load_gpr(iv, S1);
         alu_r_imm8(self.enc, 0, S1, plan.lanes as i8);
@@ -3698,6 +3853,7 @@ impl<'a> FnGen<'a> {
         self.enc.jmp(&top);
         // Scalar tail: if ivar >= bound exit the loop entirely.
         self.enc.mark(&tail);
+        pop_r(self.enc, RCX);
         self.load_gpr(iv, S1);
         self.load_gpr(self.val_var(plan.bound), S2);
         cmp_rr(self.enc, S1, S2);
@@ -3769,6 +3925,68 @@ pub fn compile_native(ctx: &Ctx, module: &Module, freestanding: bool) -> LResult
     Ok(obj)
 }
 
+
+/// Encode one function body into `enc` (register allocation included),
+/// returning its stats and whether it uses the bump allocator.
+fn encode_one_x64(ctx: &Ctx, module: &Module, i: usize, e: &FnInfo, enc: &mut Enc, allow_simd: bool, abi: Abi) -> (FnStats, bool) {
+    let ir = e.ir.as_ref().unwrap();
+    let start = enc.buf.len();
+    enc.mark(&format!("__fn_{}", i));
+    let set = match abi {
+        Abi::SysV => RegSet::sysv_amd64(),
+        Abi::Win64 => RegSet::win64_amd64(),
+        Abi::AAPCS64 | Abi::WinArm64 => unreachable!("x86-64 codegen for an AArch64 ABI")
+    };
+    let (spills, simd_loops, frame_bytes, g_uses_alloc) = {
+        let mut g = FnGen {
+            ctx,
+            enc: &mut *enc,
+            module,
+            fidx: i,
+            entry: e,
+            ir,
+            set,
+            locs: Vec::new(),
+            homes: Vec::new(),
+            nslots: ir.slots.len(),
+            nparams: e.params.len(),
+            sret: ret_is_agg(ctx, e.ret),
+            total_below: 0,
+            sub_amt: 0,
+            save_i_disp: 0,
+            xsave_disp: 0,
+            save_x_disp: 0,
+            sret_disp: 0,
+            callee_saved: Vec::new(),
+            uses_alloc: false,
+            allow_simd,
+            spills: 0,
+            simd_loops: 0,
+            frame_bytes: 0,
+        };
+        g.gen();
+        (g.spills, g.simd_loops, g.frame_bytes, g.uses_alloc)
+    };
+    let bytes = enc.buf.len() - start;
+    let insns: usize = ir.blocks.iter().map(|b| b.ops.len()).sum();
+    let calls = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .filter(|x| matches!(x.op, Op::Call { .. }))
+        .count();
+    let traps = ir.blocks.iter().flat_map(|b| &b.ops).filter(|x| op_can_trap(&x.op)).count();
+    (FnStats {
+        insns,
+        bytes,
+        stk_bytes: frame_bytes,
+        spills,
+        calls,
+        traps,
+        simd_loops: simd_loops as usize,
+    }, g_uses_alloc)
+}
+
 pub fn compile_native_entry(
     ctx: &Ctx,
     module: &Module,
@@ -3783,67 +4001,69 @@ pub fn compile_native_entry(
     let mut enc = Enc::new();
     let mut uses_alloc = bss_size > 0;
     let mut per_fn: Vec<FnStats> = (0..module.entries.len()).map(|_| FnStats::default()).collect();
-    let live_set: std::collections::HashSet<usize> = live.iter().copied().collect();
-    for &i in &live {
-        let e = &module.entries[i];
-        let ir = e.ir.as_ref().unwrap();
-        let start = enc.buf.len();
-        enc.mark(&format!("__fn_{}", i));
-        let set = match abi {
-            Abi::SysV => RegSet::sysv_amd64(),
-            Abi::Win64 => RegSet::win64_amd64(),
-            Abi::AAPCS64 | Abi::WinArm64 => unreachable!("x86-64 codegen for an AArch64 ABI")
+    let threads = crate::par_threads(live.len());
+    if threads <= 1 {
+        for &i in &live {
+            let e = &module.entries[i];
+            let (st, ua) = encode_one_x64(ctx, module, i, e, &mut enc, allow_simd, abi);
+            uses_alloc |= ua;
+            per_fn[i] = st;
+        }
+    } else {
+        // Per-thread Enc buffers merged in `live` order. Chunk-local
+        // fresh labels (`__h<digits>`) collide across threads, so they
+        // are renamed with a chunk suffix on merge; `__fn_*` labels are
+        // globally unique by construction, and the serial entry/trap
+        // tail below references them by their original names.
+        struct EncChunk {
+            buf: Vec<u8>,
+            labels: HashMap<String, u64>,
+            fixups: Vec<Fixup>,
+            stats: Vec<(usize, FnStats)>,
+            uses_alloc: bool,
+        }
+        let chunk_len = (live.len() + threads - 1) / threads;
+        let chunks: Vec<EncChunk> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for part in live.chunks(chunk_len) {
+                handles.push(s.spawn(move || {
+                    let mut enc = Enc::new();
+                    let mut stats: Vec<(usize, FnStats)> = Vec::with_capacity(part.len());
+                    let mut ua_any = false;
+                    for &i in part {
+                        let e = &module.entries[i];
+                        let (st, ua) = encode_one_x64(ctx, module, i, e, &mut enc, allow_simd, abi);
+                        ua_any |= ua;
+                        stats.push((i, st));
+                    }
+                    EncChunk { buf: enc.buf, labels: enc.labels, fixups: enc.fixups, stats, uses_alloc: ua_any }
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let is_fresh = |name: &str| -> bool {
+            name.len() > 3 && name.starts_with("__h") && name[3..].bytes().all(|b| b.is_ascii_digit())
         };
-        let (spills, simd_loops, frame_bytes, g_uses_alloc) = {
-            let mut g = FnGen {
-                ctx,
-                enc: &mut enc,
-                module,
-                fidx: i,
-                entry: e,
-                ir,
-                set,
-                locs: Vec::new(),
-                homes: Vec::new(),
-                nslots: ir.slots.len(),
-                nparams: e.params.len(),
-                sret: ret_is_agg(ctx, e.ret),
-                total_below: 0,
-                sub_amt: 0,
-                save_i_disp: 0,
-                xsave_disp: 0,
-                save_x_disp: 0,
-                sret_disp: 0,
-                callee_saved: Vec::new(),
-                uses_alloc: false,
-                allow_simd,
-                spills: 0,
-                simd_loops: 0,
-                frame_bytes: 0,
-            };
-            g.gen();
-            (g.spills, g.simd_loops, g.frame_bytes, g.uses_alloc)
-        };
-        uses_alloc = uses_alloc || g_uses_alloc;
-        let bytes = enc.buf.len() - start;
-        let insns: usize = ir.blocks.iter().map(|b| b.ops.len()).sum();
-        let calls = ir
-            .blocks
-            .iter()
-            .flat_map(|b| &b.ops)
-            .filter(|x| matches!(x.op, Op::Call { .. }))
-            .count();
-        let traps = ir.blocks.iter().flat_map(|b| &b.ops).filter(|x| op_can_trap(&x.op)).count();
-        per_fn[i] = FnStats {
-            insns,
-            bytes,
-            stk_bytes: frame_bytes,
-            spills,
-            calls,
-            traps,
-            simd_loops: simd_loops as usize,
-        };
-        let _ = &live_set;
+        for (ci, ch) in chunks.into_iter().enumerate() {
+            uses_alloc |= ch.uses_alloc;
+            for (i, st) in ch.stats {
+                per_fn[i] = st;
+            }
+            let base = enc.buf.len() as u64;
+            enc.buf.extend_from_slice(&ch.buf);
+            let suffix = format!("_p{}", ci);
+            for mut fx in ch.fixups {
+                fx.off += base as u32;
+                if is_fresh(&fx.sym) {
+                    fx.sym.push_str(&suffix);
+                }
+                enc.fixups.push(fx);
+            }
+            for (name, off) in ch.labels {
+                let key = if is_fresh(&name) { format!("{}{}", name, suffix) } else { name };
+                enc.labels.insert(key, off + base);
+            }
+        }
     }
     // Entry sequence + trap stubs. SysV/ELF: `_start` zeroes rbp, runs
     // top-level checks, calls the entry, and exits via exit_group; traps

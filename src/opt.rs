@@ -23,7 +23,7 @@
 use crate::check::{scalar_of, Module};
 use crate::ir::{AluOp, CmpOp, Ins, IrFn, Mode, Op, Term, ValId, NO_VAL};
 use crate::{Ctx, TypeId};
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 // ---------------------------------------------------------------------------
 // Entry points
@@ -31,24 +31,105 @@ use std::collections::{HashMap, HashSet};
 
 pub fn optimize_module(ctx: &Ctx, module: &mut Module) {
     inline_small_fns(ctx, module);
-    for e in module.entries.iter_mut() {
-        if let Some(ir) = &mut e.ir {
-            optimize_fn(ctx, ir);
+    // Per-fn pipeline is independent (`ctx` read-only); run it in
+    // parallel across entries when the module is big enough.
+    let n_ir = module.entries.iter().filter(|e| e.ir.is_some()).count();
+    let threads = crate::par_threads(n_ir);
+    if threads <= 1 {
+        for e in module.entries.iter_mut() {
+            if let Some(ir) = &mut e.ir {
+                optimize_fn(ctx, ir);
+            }
+        }
+        return;
+    }
+    let chunk_len = (module.entries.len() + threads - 1) / threads;
+    std::thread::scope(|s| {
+        for chunk in module.entries.chunks_mut(chunk_len) {
+            s.spawn(move || {
+                for e in chunk.iter_mut() {
+                    if let Some(ir) = &mut e.ir {
+                        optimize_fn(ctx, ir);
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Cheap structural fingerprint: a round that leaves it unchanged
+/// cannot enable further rewrites, so the second round is skipped.
+fn fn_checksum(f: &IrFn) -> u64 {
+    fn disc(op: &Op) -> u64 {
+        match op {
+            Op::ConstI(_) => 1,
+            Op::ConstF(_) => 2,
+            Op::ConstBool(_) => 3,
+            Op::Copy(_) => 4,
+            Op::Load(_) => 5,
+            Op::Store(_, _) => 6,
+            Op::Alu { .. } => 7,
+            Op::Cmp { .. } => 8,
+            Op::Sel { .. } => 9,
+            Op::Cast { .. } => 10,
+            Op::Call { .. } => 11,
+            Op::FieldLd { .. } => 12,
+            Op::FieldSt { .. } => 13,
+            Op::BitLd { .. } => 14,
+            Op::BitSt { .. } => 15,
+            Op::IndexLd { .. } => 16,
+            Op::IndexSt { .. } => 17,
+            Op::MakeStruct { .. } => 18,
+            Op::MakeSum { .. } => 19,
+            Op::Untag { .. } => 20,
+            Op::Payload { .. } => 21,
+            Op::Len { .. } => 22,
+            Op::Slice { .. } => 23,
+            Op::Alloc { .. } => 24,
+            Op::Addr { .. } => 25,
+            Op::Bswap { .. } => 26,
+            Op::Fence => 27,
+            Op::Trap => 28,
         }
     }
+    let mut h: u64 = 0xcbf1_9e48_4c22_3251;
+    let mix = |h: &mut u64, x: u64| {
+        *h = (*h ^ x).wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, f.blocks.len() as u64);
+    mix(&mut h, f.vals.len() as u64);
+    for b in &f.blocks {
+        mix(&mut h, b.ops.len() as u64);
+        for ins in &b.ops {
+            mix(&mut h, disc(&ins.op));
+            if let Some(r) = ins.res {
+                mix(&mut h, r.0 as u64 + 1);
+            }
+        }
+    }
+    h
 }
 
 pub fn optimize_fn(ctx: &Ctx, f: &mut IrFn) {
-    for _ in 0..2 {
+    // Dominators depend only on block structure (terminators), which
+    // none of the passes below change: build once, share across rounds.
+    let dominfo = if f.blocks.is_empty() { None } else { Some(dominators(f)) };
+    let mut prev = fn_checksum(f);
+    for _round in 0..2 {
         crate::ir::fold(ctx, f);
         simplify(ctx, f);
         copy_propagate(f);
-        gvn(f);
+        gvn(f, &dominfo);
         copy_propagate(f);
         forward_stores(f);
         copy_propagate(f);
-        licm(ctx, f);
+        licm(ctx, f, &dominfo);
         dce(f);
+        let now = fn_checksum(f);
+        if now == prev {
+            break;
+        }
+        prev = now;
     }
 }
 
@@ -63,32 +144,44 @@ enum CVal {
 }
 
 fn const_map(f: &IrFn) -> Vec<Option<CVal>> {
+    // Memoised DFS through Copy chains (SSA dominance makes the Copy
+    // graph acyclic; the depth cap is belt-and-braces). This replaces
+    // the old whole-program fixpoint, which rescanned every op per pass.
     let mut cs: Vec<Option<CVal>> = vec![None; f.vals.len()];
-    loop {
-        let mut changed = false;
-        for b in &f.blocks {
-            for ins in &b.ops {
-                let Some(r) = ins.res else { continue };
-                let i = r.0 as usize;
-                if cs[i].is_some() {
-                    continue;
-                }
-                let v = match &ins.op {
-                    Op::ConstI(x) => Some(CVal::I(*x as u64)),
-                    Op::ConstF(x) => Some(CVal::F(*x)),
-                    Op::ConstBool(x) => Some(CVal::I(if *x { 1 } else { 0 })),
-                    Op::Copy(a) => cs.get(a.0 as usize).copied().flatten(),
-                    _ => None,
-                };
-                if let Some(v) = v {
-                    cs[i] = Some(v);
-                    changed = true;
+    let mut defop: Vec<Option<&Op>> = vec![None; f.vals.len()];
+    for b in &f.blocks {
+        for ins in &b.ops {
+            if let Some(r) = ins.res {
+                if (r.0 as usize) < defop.len() {
+                    defop[r.0 as usize] = Some(&ins.op);
                 }
             }
         }
-        if !changed {
-            break;
+    }
+    fn resolve_const(v: ValId, defop: &[Option<&Op>], cs: &mut [Option<CVal>], depth: u32) -> Option<CVal> {
+        if depth > 4096 {
+            return None;
         }
+        let i = v.0 as usize;
+        if let Some(c) = cs.get(i).copied().flatten() {
+            return Some(c);
+        }
+        let c = match defop.get(i).copied().flatten() {
+            Some(Op::ConstI(x)) => Some(CVal::I(*x as u64)),
+            Some(Op::ConstF(x)) => Some(CVal::F(*x)),
+            Some(Op::ConstBool(x)) => Some(CVal::I(if *x { 1 } else { 0 })),
+            Some(Op::Copy(a)) => resolve_const(*a, defop, cs, depth + 1),
+            _ => None,
+        };
+        if c.is_some() {
+            if i < cs.len() {
+                cs[i] = c;
+            }
+        }
+        c
+    }
+    for i in 0..cs.len() {
+        resolve_const(ValId(i as u32), &defop, &mut cs, 0);
     }
     cs
 }
@@ -188,6 +281,11 @@ fn copy_map(f: &IrFn) -> Vec<ValId> {
 }
 
 pub fn copy_propagate(f: &mut IrFn) {
+    // Early-out: no Copy instructions -> nothing to propagate (the
+    // common case after the first round's cleanup).
+    if !f.blocks.iter().flat_map(|b| &b.ops).any(|ins| matches!(ins.op, Op::Copy(_))) {
+        return;
+    }
     let map = copy_map(f);
     for b in f.blocks.iter_mut() {
         for ins in b.ops.iter_mut() {
@@ -226,39 +324,63 @@ fn preds(f: &IrFn) -> Vec<Vec<usize>> {
     p
 }
 
-/// Dominator sets (iterative bitsets) + idom tree children. Block 0 is entry.
-fn dominators(f: &IrFn) -> (Vec<Vec<bool>>, Vec<Vec<usize>>) {
+/// Dominator sets as flat u64-word bitsets + idom tree children.
+/// Block 0 is entry. Unreachable blocks keep the all-ones row, exactly
+/// as the former Vec<Vec<bool>> version behaved.
+struct DomInfo {
+    words: usize,
+    dom: Vec<u64>,
+    children: Vec<Vec<usize>>,
+}
+
+impl DomInfo {
+    /// True when block `a` dominates block `b`.
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        self.words > 0 && (self.dom[b * self.words + a / 64] >> (a % 64)) & 1 == 1
+    }
+}
+
+fn dominators(f: &IrFn) -> DomInfo {
     let n = f.blocks.len();
+    if n == 0 {
+        return DomInfo { words: 0, dom: Vec::new(), children: Vec::new() };
+    }
     let pr = preds(f);
-    let mut dom: Vec<Vec<bool>> = vec![vec![false; n]; n];
-    for i in 0..n {
-        dom[i] = vec![true; n];
+    let words = (n + 63) / 64;
+    let mut dom = vec![u64::MAX; n * words];
+    if n % 64 != 0 {
+        let last_mask = (1u64 << (n % 64)) - 1;
+        for b in 0..n {
+            dom[b * words + words - 1] &= last_mask;
+        }
     }
-    if n > 0 {
-        dom[0] = vec![false; n];
-        dom[0][0] = true;
+    for w in &mut dom[0..words] {
+        *w = 0;
     }
+    dom[0] = 1;
+    let mut nd = vec![0u64; words];
     loop {
         let mut changed = false;
         for b in 1..n {
             if pr[b].is_empty() {
                 continue;
             }
-            let mut nd = vec![true; n];
             let mut first = true;
-            for p in &pr[b] {
+            for &p in &pr[b] {
+                let prow = &dom[p * words..(p + 1) * words];
                 if first {
-                    nd = dom[*p].clone();
+                    nd.copy_from_slice(prow);
                     first = false;
                 } else {
-                    for i in 0..n {
-                        nd[i] = nd[i] && dom[*p][i];
+                    for w in 0..words {
+                        nd[w] &= prow[w];
                     }
                 }
             }
-            nd[b] = true;
-            if nd != dom[b] {
-                dom[b] = nd;
+            nd[b / 64] |= 1u64 << (b % 64);
+            let row = &mut dom[b * words..(b + 1) * words];
+            if row[..] != nd[..] {
+                row.copy_from_slice(&nd);
                 changed = true;
             }
         }
@@ -266,14 +388,17 @@ fn dominators(f: &IrFn) -> (Vec<Vec<bool>>, Vec<Vec<usize>>) {
             break;
         }
     }
+    let sizes: Vec<usize> = (0..n)
+        .map(|b| dom[b * words..(b + 1) * words].iter().map(|w| w.count_ones() as usize).sum())
+        .collect();
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
     for b in 1..n {
         // idom = strict dominator with greatest dom-set size.
         let mut best: Option<usize> = None;
         let mut bestsz = 0usize;
         for d in 0..n {
-            if d != b && dom[b][d] {
-                let sz = dom[d].iter().filter(|x| **x).count();
+            if d != b && (dom[b * words + d / 64] >> (d % 64)) & 1 == 1 {
+                let sz = sizes[d];
                 if sz > bestsz {
                     bestsz = sz;
                     best = Some(d);
@@ -284,7 +409,7 @@ fn dominators(f: &IrFn) -> (Vec<Vec<bool>>, Vec<Vec<usize>>) {
             children[d].push(b);
         }
     }
-    (dom, children)
+    DomInfo { words, dom, children }
 }
 
 // ---------------------------------------------------------------------------
@@ -317,7 +442,7 @@ fn simplify(ctx: &Ctx, f: &mut IrFn) {
     let cs = const_map(f);
     let cst = |v: ValId| cs.get(v.0 as usize).copied().flatten();
     // Phase A: decide replacements (immutable scan).
-    let mut repl: HashMap<(usize, usize), Repl> = HashMap::new();
+    let mut repl: FxHashMap<(usize, usize), Repl> = FxHashMap::default();
     for (bi, b) in f.blocks.iter().enumerate() {
         for (ii, ins) in b.ops.iter().enumerate() {
             let Some(r) = ins.res else { continue };
@@ -406,7 +531,7 @@ fn simplify(ctx: &Ctx, f: &mut IrFn) {
         return;
     }
     // Pre-allocate fresh value ids for inserted shift constants.
-    let mut shift_vals: HashMap<(usize, usize), ValId> = HashMap::new();
+    let mut shift_vals: FxHashMap<(usize, usize), ValId> = FxHashMap::default();
     let mut keys: Vec<(usize, usize)> = repl.keys().copied().collect();
     keys.sort_unstable();
     for k in &keys {
@@ -418,8 +543,11 @@ fn simplify(ctx: &Ctx, f: &mut IrFn) {
             shift_vals.insert(*k, v);
         }
     }
-    // Phase B: rebuild affected blocks.
-    for (bi, b) in f.blocks.iter_mut().enumerate() {
+    // Phase B: rebuild only the affected blocks.
+    let mut affected: Vec<usize> = keys.iter().map(|k| k.0).collect();
+    affected.dedup();
+    for bi in affected {
+        let b = &mut f.blocks[bi];
         let mut new_ops: Vec<Ins> = Vec::with_capacity(b.ops.len() + 2);
         for (ii, ins) in b.ops.drain(..).enumerate() {
             match repl.get(&(bi, ii)) {
@@ -477,83 +605,146 @@ fn is_pure_gvn(op: &Op) -> bool {
     }
 }
 
-fn op_key(op: &Op, ty: Option<TypeId>) -> String {
-    // The result type matters: ConstI(0) as bool and as u32 have the
-    // same Debug form but different widths/cleaning downstream.
-    format!("{:?}|{:?}", op, ty)
+/// Hashable GVN key component (the result `TypeId` is paired with it:
+/// ConstI(0) as bool and as u32 differ in width/cleaning downstream).
+/// ConstF is keyed by bit pattern so +0.0/-0.0 stay distinct (and
+/// distinct NaN payloads simply miss CSE, never collide wrongly).
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum KeyKind {
+    Alu(AluOp, ValId, ValId),
+    Cmp(CmpOp, ValId, ValId),
+    Cast(ValId, TypeId),
+    Bswap(ValId, TypeId),
+    Sel(ValId, ValId, ValId),
+    Untag(ValId),
+    Payload(ValId, u32),
+    Len(ValId),
+    FieldLd(ValId, u32),
+    BitLd(ValId, u64, u32, TypeId),
+    FieldSt(ValId, u32, ValId),
+    BitSt(ValId, u64, u32, ValId, TypeId),
+    MakeStruct(TypeId, Vec<ValId>),
+    MakeSum(TypeId, u32, Option<ValId>),
+    ConstI(i64),
+    ConstF(u64),
+    ConstBool(bool),
+    IndexLd(ValId, ValId, Option<ValId>),
 }
 
-fn gvn(f: &mut IrFn) {
-    if f.blocks.is_empty() {
-        return;
-    }
-    let (_dom, children) = dominators(f);
+type GvnKey = (TypeId, KeyKind);
+
+fn key_of(op: &Op, ty: TypeId) -> Option<GvnKey> {
+    let k = match op {
+        Op::Alu { op, a, b } => KeyKind::Alu(*op, *a, *b),
+        Op::Cmp { op, a, b } => KeyKind::Cmp(*op, *a, *b),
+        Op::Cast { a, to } => KeyKind::Cast(*a, *to),
+        Op::Bswap { a, ty } => KeyKind::Bswap(*a, *ty),
+        Op::Sel { c, a, b } => KeyKind::Sel(*c, *a, *b),
+        Op::Untag { sum } => KeyKind::Untag(*sum),
+        Op::Payload { sum, variant } => KeyKind::Payload(*sum, *variant),
+        Op::Len { base } => KeyKind::Len(*base),
+        Op::FieldLd { obj, field } => KeyKind::FieldLd(*obj, *field),
+        Op::BitLd { obj, bit_off, bits, ty } => KeyKind::BitLd(*obj, *bit_off, *bits, *ty),
+        Op::FieldSt { obj, field, val } => KeyKind::FieldSt(*obj, *field, *val),
+        Op::BitSt { obj, bit_off, bits, val, ty } => KeyKind::BitSt(*obj, *bit_off, *bits, *val, *ty),
+        Op::MakeStruct { ty, vals } => KeyKind::MakeStruct(*ty, vals.clone()),
+        Op::MakeSum { ty, variant, payload } => KeyKind::MakeSum(*ty, *variant, *payload),
+        Op::ConstI(x) => KeyKind::ConstI(*x),
+        Op::ConstF(x) => KeyKind::ConstF(x.to_bits()),
+        Op::ConstBool(x) => KeyKind::ConstBool(*x),
+        Op::IndexLd { base, idx, len } => KeyKind::IndexLd(*base, *idx, *len),
+        _ => return None,
+    };
+    Some((ty, k))
+}
+
+fn gvn(f: &mut IrFn, dominfo: &Option<DomInfo>) {
+    let Some(dominfo) = dominfo else { return };
+    let children = &dominfo.children;
     let n = f.blocks.len();
     let mut canon: Vec<ValId> = (0..f.vals.len() as u32).map(ValId).collect();
     let mut visited = vec![false; n];
-    // Iterative DFS over the dominator tree.
-    let mut stack: Vec<(usize, HashMap<String, ValId>)> = vec![(0, HashMap::new())];
-    while let Some((b, mut avail)) = stack.pop() {
-        if visited[b] {
-            continue;
-        }
-        visited[b] = true;
-        let mut idx_cache: HashMap<String, ValId> = HashMap::new();
-        let mut load_cache: HashMap<u32, ValId> = HashMap::new();
-        for ins in f.blocks[b].ops.iter_mut() {
-            // Canonicalise operands first.
-            remap_op(&mut ins.op, &canon);
-            // Barriers clear the intra-block caches (calls carry a result,
-            // so this must run before the res check).
-            match &ins.op {
-                Op::Store(s, _) => {
-                    load_cache.remove(s);
+    // Iterative DFS over the dominator tree with ONE availability map:
+    // insertions are recorded on a trail and rolled back on exit, so
+    // children inherit the parent's entries without cloning the map.
+    let mut avail: FxHashMap<GvnKey, ValId> = FxHashMap::default();
+    let mut trail: Vec<GvnKey> = Vec::new();
+    enum Act {
+        Enter(usize),
+        Exit(usize),
+    }
+    let mut stack: Vec<Act> = vec![Act::Enter(0)];
+    while let Some(act) = stack.pop() {
+        match act {
+            Act::Exit(cp) => {
+                while trail.len() > cp {
+                    let k = trail.pop().unwrap();
+                    avail.remove(&k);
                 }
-                Op::IndexSt { .. } | Op::Alloc { .. } | Op::Trap => idx_cache.clear(),
-                Op::Call { .. } | Op::Addr { .. } => {
-                    idx_cache.clear();
-                    load_cache.clear();
-                }
-                _ => {}
             }
-            let Some(r) = ins.res else { continue };
-            if !is_pure_gvn(&ins.op) {
-                // Intra-block IndexLd CSE (bounds-trap-free loads only).
-                if let Op::IndexLd { len: None, .. } = &ins.op {
-                    let key = op_key(&ins.op, Some(f.vals[r.0 as usize]));
-                    if let Some(prev) = idx_cache.get(&key) {
-                        let prev = *prev;
-                        ins.op = Op::Copy(prev);
-                        canon[r.0 as usize] = prev;
+            Act::Enter(b) => {
+                if visited[b] {
+                    continue;
+                }
+                visited[b] = true;
+                stack.push(Act::Exit(trail.len()));
+                let mut idx_cache: FxHashMap<GvnKey, ValId> = FxHashMap::default();
+                let mut load_cache: FxHashMap<u32, ValId> = FxHashMap::default();
+                for ins in f.blocks[b].ops.iter_mut() {
+                    // Canonicalise operands first.
+                    remap_op(&mut ins.op, &canon);
+                    // Barriers clear the intra-block caches (calls carry a result,
+                    // so this must run before the res check).
+                    match &ins.op {
+                        Op::Store(s, _) => {
+                            load_cache.remove(s);
+                        }
+                        Op::IndexSt { .. } | Op::Alloc { .. } | Op::Trap => idx_cache.clear(),
+                        Op::Call { .. } | Op::Addr { .. } => {
+                            idx_cache.clear();
+                            load_cache.clear();
+                        }
+                        _ => {}
+                    }
+                    let Some(r) = ins.res else { continue };
+                    if !is_pure_gvn(&ins.op) {
+                        // Intra-block IndexLd CSE (bounds-trap-free loads only).
+                        if let Op::IndexLd { len: None, .. } = &ins.op {
+                            let key = key_of(&ins.op, f.vals[r.0 as usize]).unwrap();
+                            if let Some(prev) = idx_cache.get(&key) {
+                                let prev = *prev;
+                                ins.op = Op::Copy(prev);
+                                canon[r.0 as usize] = prev;
+                                continue;
+                            }
+                            idx_cache.insert(key, r);
+                        } else if let Op::Load(s) = &ins.op {
+                            let s = *s;
+                            if f.slots.get(s as usize).map_or(false, |sl| sl.mode != Mode::Mut) {
+                                if let Some(prev) = load_cache.get(&s) {
+                                    let prev = *prev;
+                                    ins.op = Op::Copy(prev);
+                                    canon[r.0 as usize] = prev;
+                                    continue;
+                                }
+                                load_cache.insert(s, r);
+                            }
+                        }
                         continue;
                     }
-                    idx_cache.insert(key, r);
-                } else if let Op::Load(s) = &ins.op {
-                    let s = *s;
-                    if f.slots.get(s as usize).map_or(false, |sl| sl.mode != Mode::Mut) {
-                        if let Some(prev) = load_cache.get(&s) {
-                            let prev = *prev;
-                            ins.op = Op::Copy(prev);
-                            canon[r.0 as usize] = prev;
-                            continue;
-                        }
-                        load_cache.insert(s, r);
+                    let key = key_of(&ins.op, f.vals[r.0 as usize]).unwrap();
+                    if let Some(prev) = avail.get(&key).copied() {
+                        ins.op = Op::Copy(prev);
+                        canon[r.0 as usize] = prev;
+                    } else {
+                        avail.insert(key.clone(), r);
+                        trail.push(key);
                     }
                 }
-                continue;
+                for c in children[b].iter().rev() {
+                    stack.push(Act::Enter(*c));
+                }
             }
-            let key = op_key(&ins.op, Some(f.vals[r.0 as usize]));
-            let hit = avail.get(&key).copied();
-            if let Some(prev) = hit {
-                let prev = prev;
-                ins.op = Op::Copy(prev);
-                canon[r.0 as usize] = prev;
-            } else {
-                avail.insert(key, r);
-            }
-        }
-        for c in children[b].iter().rev() {
-            stack.push((*c, avail.clone()));
         }
     }
     // Unreachable blocks: intra-block CSE only, with empty availability.
@@ -561,7 +752,7 @@ fn gvn(f: &mut IrFn) {
         if visited[b] {
             continue;
         }
-        let mut idx_cache: HashMap<String, ValId> = HashMap::new();
+        let mut idx_cache: FxHashMap<GvnKey, ValId> = FxHashMap::default();
         for ins in f.blocks[b].ops.iter_mut() {
             remap_op(&mut ins.op, &canon);
             let Some(r) = ins.res else {
@@ -571,7 +762,7 @@ fn gvn(f: &mut IrFn) {
                 continue;
             };
             if let Op::IndexLd { len: None, .. } = &ins.op {
-                let key = op_key(&ins.op, Some(f.vals[r.0 as usize]));
+                let key = key_of(&ins.op, f.vals[r.0 as usize]).unwrap();
                 if let Some(prev) = idx_cache.get(&key) {
                     let prev = *prev;
                     ins.op = Op::Copy(prev);
@@ -590,7 +781,7 @@ fn gvn(f: &mut IrFn) {
 
 fn forward_stores(f: &mut IrFn) {
     for b in f.blocks.iter_mut() {
-        let mut last: HashMap<u32, ValId> = HashMap::new();
+        let mut last: FxHashMap<u32, ValId> = FxHashMap::default();
         for ins in b.ops.iter_mut() {
             match &ins.op {
                 Op::Store(s, v) => {
@@ -615,28 +806,35 @@ fn forward_stores(f: &mut IrFn) {
 // LICM for natural loops (pure non-trapping invariants only)
 // ---------------------------------------------------------------------------
 
-fn licm(ctx: &Ctx, f: &mut IrFn) {
+fn licm(ctx: &Ctx, f: &mut IrFn, dominfo: &Option<DomInfo>) {
     let _ = ctx;
-    if f.blocks.is_empty() {
+    let Some(dom) = dominfo else { return };
+    // Cheap pre-scan: checker-emitted loops always have a back edge to
+    // a lower-or-equal block index; without one there is nothing to do.
+    let has_back_edge = f.blocks.iter().enumerate().any(|(b, blk)| match &blk.term {
+        Some(Term::Jmp(t)) => *t <= b,
+        Some(Term::Br { t, f: ff, .. }) => *t <= b || *ff <= b,
+        _ => false,
+    });
+    if !has_back_edge {
         return;
     }
-    let (dom, _children) = dominators(f);
     let pr = preds(f);
     let n = f.blocks.len();
     // Find natural loops from back edges.
     struct Loop {
         header: usize,
-        members: HashSet<usize>,
+        members: FxHashSet<usize>,
         preheader: usize,
     }
     let mut loops: Vec<Loop> = Vec::new();
     for b in 0..n {
         for h in succs(f, b) {
-            if h >= n || !dom[b][h] {
+            if h >= n || !dom.dominates(h, b) {
                 continue; // b->h is not a back edge
             }
             // Natural loop of b->h.
-            let mut members: HashSet<usize> = HashSet::new();
+            let mut members: FxHashSet<usize> = FxHashSet::default();
             members.insert(h);
             let mut stack = vec![b];
             while let Some(x) = stack.pop() {
@@ -668,9 +866,9 @@ fn licm(ctx: &Ctx, f: &mut IrFn) {
     }
 }
 
-fn hoist_loop(f: &mut IrFn, _header: usize, members: &HashSet<usize>, preheader: usize) {
+fn hoist_loop(f: &mut IrFn, _header: usize, members: &FxHashSet<usize>, preheader: usize) {
     // Loop-defined values.
-    let mut loop_defs: HashSet<ValId> = HashSet::new();
+    let mut loop_defs: FxHashSet<ValId> = FxHashSet::default();
     for b in members {
         for ins in &f.blocks[*b].ops {
             if let Some(r) = ins.res {
@@ -680,8 +878,8 @@ fn hoist_loop(f: &mut IrFn, _header: usize, members: &HashSet<usize>, preheader:
     }
     let has_call = members.iter().any(|b| f.blocks[*b].ops.iter().any(|i| matches!(i.op, Op::Call { .. })));
     // Slots never stored in the loop (and not address-escaped in the loop).
-    let mut stored_slots: HashSet<u32> = HashSet::new();
-    let mut escaped_slots: HashSet<u32> = HashSet::new();
+    let mut stored_slots: FxHashSet<u32> = FxHashSet::default();
+    let mut escaped_slots: FxHashSet<u32> = FxHashSet::default();
     for b in members {
         for ins in &f.blocks[*b].ops {
             match &ins.op {
@@ -716,7 +914,7 @@ fn hoist_loop(f: &mut IrFn, _header: usize, members: &HashSet<usize>, preheader:
         let _ = f;
         false
     };
-    let mut hoisted: HashSet<ValId> = HashSet::new();
+    let mut hoisted: FxHashSet<ValId> = FxHashSet::default();
     loop {
         // Scan member blocks in index order; collect candidates this pass.
         let member_list: Vec<usize> = {
@@ -731,7 +929,12 @@ fn hoist_loop(f: &mut IrFn, _header: usize, members: &HashSet<usize>, preheader:
                     continue;
                 }
                 let Some(r) = ins.res else { continue };
-                let ok = ins.op.operands().iter().all(|v| !loop_defs.contains(v) || hoisted.contains(v));
+                let mut ok = true;
+                ins.op.for_each_operand(&mut |v| {
+                    if loop_defs.contains(&v) && !hoisted.contains(&v) {
+                        ok = false;
+                    }
+                });
                 if ok {
                     to_move.push((*b, i));
                     hoisted.insert(r);
@@ -744,7 +947,7 @@ fn hoist_loop(f: &mut IrFn, _header: usize, members: &HashSet<usize>, preheader:
         // Remove in reverse order per block, append to preheader in
         // discovery order (dependencies discovered in earlier passes are
         // already in the preheader).
-        let mut by_block: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut by_block: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
         for (b, i) in &to_move {
             by_block.entry(*b).or_default().push(*i);
         }
@@ -772,28 +975,34 @@ fn dce(f: &mut IrFn) {
     crate::ir::dce(f);
     // Drop unused Addr results (pure address computation, no trap, no
     // memory effect). Alloc/Call/Store/IndexSt/Trap stay (side effects).
-    let mut used: HashSet<ValId> = HashSet::new();
+    let mut used = vec![false; f.vals.len()];
+    let mark = |v: ValId, used: &mut [bool]| {
+        let i = v.0 as usize;
+        if i < used.len() {
+            used[i] = true;
+        }
+    };
     for b in &f.blocks {
         for ins in &b.ops {
-            for v in ins.op.operands() {
-                used.insert(v);
-            }
+            ins.op.for_each_operand(&mut |v| mark(v, &mut used));
         }
         if let Some(t) = &b.term {
             match t {
-                Term::Ret(v) => {
-                    used.insert(*v);
-                }
-                Term::Br { cond, .. } => {
-                    used.insert(*cond);
-                }
+                Term::Ret(v) => mark(*v, &mut used),
+                Term::Br { cond, .. } => mark(*cond, &mut used),
                 _ => {}
             }
         }
     }
     for b in f.blocks.iter_mut() {
         b.ops.retain(|ins| {
-            !(matches!(ins.op, Op::Addr { .. }) && ins.res.map_or(true, |r| !used.contains(&r)))
+            if !matches!(ins.op, Op::Addr { .. }) {
+                return true;
+            }
+            match ins.res {
+                Some(r) => (r.0 as usize) < used.len() && used[r.0 as usize],
+                None => false,
+            }
         });
     }
 }

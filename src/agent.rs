@@ -170,7 +170,7 @@ fn top_def_name(ctx: &Ctx, form: crate::SexpId) -> Option<(String, String)> {
     if !matches!(kind.as_str(), "fn" | "ext" | "const" | "type") {
         return None;
     }
-    let es = ctx.elems(form);
+    let es = ctx.elems_ref(form);
     let nm = ctx.sym_of(*es.get(1)?)?;
     Some((kind, ctx.sym_name(nm).to_string()))
 }

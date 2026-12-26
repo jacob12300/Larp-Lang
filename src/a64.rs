@@ -23,7 +23,7 @@ use crate::check::*;
 use crate::elf::{Fixup, FixupKind, ObjectFile, SymVal};
 use crate::ir::*;
 use crate::regalloc::*;
-use crate::x64::{detect_simd, ArgLoc, ColKind, CompileStats, FnStats, SimdPlan, VExpr};
+use crate::x64::{detect_simd, ArgLoc, BaseSrc, ColKind, CompileStats, FnStats, SimdPlan, VExpr};
 use crate::{Ctx, LResult, TypeId};
 use std::collections::HashMap;
 
@@ -511,6 +511,14 @@ fn dup_vec(e: &mut Enc, vd: u8, vn: u8, bits: u32) {
 fn fadd_vec(e: &mut Enc, vd: u8, vn: u8, vm: u8, bits: u32) {
     let base = if bits == 32 { 0x4E22_D400 } else { 0x4E62_D400 };
     e.w(base | ((vm as u32) << 16) | ((vn as u32) << 5) | (vd as u32));
+}
+/// Integer ADD (vector, 4S): vd = vn + vm lane-wise.
+fn add_vec_s32(e: &mut Enc, vd: u8, vn: u8, vm: u8) {
+    e.w(0x4EA0_8400 | ((vm as u32) << 16) | ((vn as u32) << 5) | (vd as u32));
+}
+/// SCVTF (vector, signed 32-bit lanes to f32): vd.4s = (float)vn.4s.
+fn scvtf_vec_s32(e: &mut Enc, vd: u8, vn: u8) {
+    e.w(0x4E21_D800 | ((vn as u32) << 5) | (vd as u32));
 }
 fn fsub_vec(e: &mut Enc, vd: u8, vn: u8, vm: u8, bits: u32) {
     let base = if bits == 32 { 0x4EA2_D400 } else { 0x4EE2_D400 };
@@ -3315,10 +3323,14 @@ impl<'a> FnGenA<'a> {
 }
 
 impl<'a> FnGenA<'a> {
-    fn simd_colptr(&mut self, slot: u32, col: usize) {
-        // Base is a slot (loaded fresh here): body-local Load results
-        // would be uninitialized on vector-loop entry.
-        self.load_gpr(self.slot_var(slot), S1);
+    fn simd_colptr(&mut self, base: BaseSrc, col: usize) {
+        // Slot bases are loaded fresh here (body-local Load results
+        // would be uninitialized on vector-loop entry); Val bases are
+        // dominating Allocs whose homes hold the header pointer.
+        match base {
+            BaseSrc::Slot(s) => self.load_gpr(self.slot_var(s), S1),
+            BaseSrc::Val(v) => self.load_gpr(self.val_var(v), S1),
+        }
         ld_x(self.enc, S2, S1, (8 + 8 * col) as i32);
     }
 
@@ -3333,25 +3345,25 @@ impl<'a> FnGenA<'a> {
         add_rr(self.enc, S1, S1, S2);
     }
 
-    fn simd_load_packed(&mut self, dst: u8, slot: u32, col: usize, bits: u32, ivar_slot: u32) {
-        self.simd_colptr(slot, col);
+    fn simd_load_packed(&mut self, dst: u8, base: BaseSrc, col: usize, bits: u32, ivar_slot: u32) {
+        self.simd_colptr(base, col);
         self.simd_addr(bits, ivar_slot);
         ld_q(self.enc, dst, S1, 0);
     }
 
-    fn simd_store_packed(&mut self, src: u8, slot: u32, col: usize, bits: u32, ivar_slot: u32) {
-        self.simd_colptr(slot, col);
+    fn simd_store_packed(&mut self, src: u8, base: BaseSrc, col: usize, bits: u32, ivar_slot: u32) {
+        self.simd_colptr(base, col);
         self.simd_addr(bits, ivar_slot);
         st_q(self.enc, src, S1, 0);
     }
 
     fn simd_expr(&mut self, e: &VExpr, dst: u8, tmp: u8, plan: &SimdPlan) {
         match e {
-            VExpr::Field { slot, col } => {
-                self.simd_load_packed(dst, *slot, *col, plan.bits, plan.ivar_slot);
+            VExpr::Field { base, col } => {
+                self.simd_load_packed(dst, *base, *col, plan.bits, plan.ivar_slot);
             }
-            VExpr::Scalar { slot } => {
-                self.simd_load_packed(dst, *slot, 0, plan.bits, plan.ivar_slot);
+            VExpr::Scalar { base } => {
+                self.simd_load_packed(dst, *base, 0, plan.bits, plan.ivar_slot);
             }
             VExpr::InvSlot(s) => {
                 self.load_xmm(self.slot_var(*s), dst);
@@ -3371,15 +3383,40 @@ impl<'a> FnGenA<'a> {
                 }
                 dup_vec(self.enc, dst, dst, plan.bits);
             }
+            VExpr::IvarCast { slot } => {
+                // dst = [i, i+1, i+2, i+3] as f32 (shared planner:
+                // bits==32 only; entry guards bound <= i32::MAX).
+                debug_assert_eq!(plan.bits, 32);
+                self.load_gpr(self.slot_var(*slot), S1);
+                fmov_gpr_s(self.enc, dst, S1);
+                dup_vec(self.enc, dst, dst, 32); // [i,i,i,i]
+                mov_imm64(self.enc, S1, 0x0000_0001_0000_0000);
+                mov_imm64(self.enc, S2, 0x0000_0003_0000_0002);
+                sub_imm(self.enc, SP, SP, 16);
+                st_x(self.enc, S1, SP, 0);
+                st_x(self.enc, S2, SP, 8);
+                ld_q(self.enc, tmp, SP, 0); // tmp = [0,1,2,3]
+                add_imm(self.enc, SP, SP, 16);
+                add_vec_s32(self.enc, dst, dst, tmp);
+                scvtf_vec_s32(self.enc, dst, dst);
+            }
             VExpr::Alu { op, l, r } => {
-                self.simd_expr(l, dst, tmp, plan);
-                if matches!(**r, VExpr::Alu { .. }) {
+                let l_alu = matches!(**l, VExpr::Alu { .. });
+                let r_alu = matches!(**r, VExpr::Alu { .. });
+                if r_alu && !l_alu {
+                    // Compound right operand first (mirrors x64): the
+                    // leaf left operand needs no stack spill.
+                    self.simd_expr(r, tmp, dst, plan);
+                    self.simd_expr(l, dst, tmp, plan);
+                } else if l_alu && r_alu {
+                    self.simd_expr(l, dst, tmp, plan);
                     sub_imm(self.enc, SP, SP, 16);
                     st_q(self.enc, dst, SP, 0);
                     self.simd_expr(r, tmp, dst, plan);
                     ld_q(self.enc, dst, SP, 0);
                     add_imm(self.enc, SP, SP, 16);
                 } else {
+                    self.simd_expr(l, dst, tmp, plan);
                     self.simd_expr(r, tmp, dst, plan);
                 }
                 match op {
@@ -3404,9 +3441,17 @@ impl<'a> FnGenA<'a> {
         add_imm(self.enc, S2, S2, plan.lanes as i64);
         cmp_rr(self.enc, S2, S1);
         self.enc.bcond(CC_HI, &tail);
+        if plan.ivar_cast {
+            // SCVTF treats lanes as signed: require bound <= i32::MAX
+            // so ivar+lane (all >= 0 here) matches the scalar cast.
+            self.load_gpr(self.val_var(plan.bound), S1);
+            mov_imm64(self.enc, S2, 0x7FFF_FFFF);
+            cmp_rr(self.enc, S1, S2);
+            self.enc.bcond(CC_HI, &tail);
+        }
         for g in &plan.groups.clone() {
             self.simd_expr(&g.expr, VS1, VS2, plan);
-            self.simd_store_packed(VS1, g.dest_slot, g.dest_col, plan.bits, plan.ivar_slot);
+            self.simd_store_packed(VS1, g.dest_base, g.dest_col, plan.bits, plan.ivar_slot);
         }
         self.load_gpr(iv, S1);
         add_imm(self.enc, S1, S1, plan.lanes as i64);
@@ -3441,6 +3486,58 @@ fn op_can_trap(op: &Op) -> bool {
 /// Compile a checked module to an AArch64 object (code + fixups +
 /// rodata) for `os`. `entry_name` is "main" (or "kernel" when
 /// freestanding).
+
+/// Encode one function body into `enc` (register allocation included),
+/// returning its stats and whether it uses the bump allocator.
+fn encode_one_a64(ctx: &Ctx, module: &Module, i: usize, e: &FnInfo, enc: &mut Enc, os: A64Os, allow_simd: bool) -> (FnStats, bool) {
+    let ir = e.ir.as_ref().unwrap();
+    let start = enc.buf.len();
+    let calls = ir.blocks.iter().flat_map(|b| &b.ops).filter(|x| matches!(x.op, Op::Call { .. })).count();
+    let traps = ir.blocks.iter().flat_map(|b| &b.ops).filter(|x| op_can_trap(&x.op)).count();
+    enc.mark(&format!("__fn_{}", i));
+    let mut g = FnGenA {
+        ctx,
+        enc: &mut *enc,
+        module,
+        fidx: i,
+        entry: e,
+        ir,
+        set: RegSet::aarch64(os.abi()),
+        os,
+        locs: Vec::new(),
+        homes: Vec::new(),
+        nslots: ir.slots.len(),
+        nparams: e.params.len(),
+        sret: ret_is_agg(ctx, e.ret),
+        sub_amt: 0,
+        save_i_disp: 0,
+        save_x_disp: 0,
+        sret_disp: 0,
+        callee_saved: Vec::new(),
+        uses_alloc: false,
+        allow_simd,
+        spills: 0,
+        simd_loops: 0,
+        frame_bytes: 0,
+    };
+    g.gen();
+    let frame_bytes = g.frame_bytes;
+    let spills = g.spills;
+    let simd_loops = g.simd_loops;
+    let used_alloc = g.uses_alloc;
+    let bytes = enc.buf.len() - start;
+    let insns: usize = ir.blocks.iter().map(|b| b.ops.len()).sum();
+    (FnStats {
+        insns,
+        bytes,
+        stk_bytes: frame_bytes,
+        spills,
+        calls,
+        traps,
+        simd_loops: simd_loops as usize,
+    }, used_alloc)
+}
+
 pub fn compile_aarch64_entry(
     ctx: &Ctx,
     module: &Module,
@@ -3453,57 +3550,67 @@ pub fn compile_aarch64_entry(
     let mut enc = Enc::new();
     let mut uses_alloc = bss_size > 0;
     let mut per_fn: Vec<FnStats> = (0..module.entries.len()).map(|_| FnStats::default()).collect();
-    for &i in &live {
-        let e = &module.entries[i];
-        let ir = e.ir.as_ref().unwrap();
-        let start = enc.buf.len();
-        let calls = ir.blocks.iter().flat_map(|b| &b.ops).filter(|x| matches!(x.op, Op::Call { .. })).count();
-        let traps = ir.blocks.iter().flat_map(|b| &b.ops).filter(|x| op_can_trap(&x.op)).count();
-        enc.mark(&format!("__fn_{}", i));
-        let mut g = FnGenA {
-            ctx,
-            enc: &mut enc,
-            module,
-            fidx: i,
-            entry: e,
-            ir,
-            set: RegSet::aarch64(os.abi()),
-            os,
-            locs: Vec::new(),
-            homes: Vec::new(),
-            nslots: ir.slots.len(),
-            nparams: e.params.len(),
-            sret: ret_is_agg(ctx, e.ret),
-            sub_amt: 0,
-            save_i_disp: 0,
-            save_x_disp: 0,
-            sret_disp: 0,
-            callee_saved: Vec::new(),
-            uses_alloc: false,
-            allow_simd,
-            spills: 0,
-            simd_loops: 0,
-            frame_bytes: 0,
-        };
-        g.gen();
-        let frame_bytes = g.frame_bytes;
-        let spills = g.spills;
-        let simd_loops = g.simd_loops;
-        let used_alloc = g.uses_alloc;
-        if used_alloc {
-            uses_alloc = true;
+    let threads = crate::par_threads(live.len());
+    if threads <= 1 {
+        for &i in &live {
+            let e = &module.entries[i];
+            let (st, ua) = encode_one_a64(ctx, module, i, e, &mut enc, os, allow_simd);
+            uses_alloc |= ua;
+            per_fn[i] = st;
         }
-        let bytes = enc.buf.len() - start;
-        let insns: usize = ir.blocks.iter().map(|b| b.ops.len()).sum();
-        per_fn[i] = FnStats {
-            insns,
-            bytes,
-            stk_bytes: frame_bytes,
-            spills,
-            calls,
-            traps,
-            simd_loops: simd_loops as usize,
+    } else {
+        // Per-thread Enc buffers merged in `live` order (see x64.rs):
+        // chunk-local fresh labels are renamed on merge, `__fn_*`
+        // labels are globally unique and referenced by the serial tail.
+        struct EncChunk {
+            buf: Vec<u8>,
+            labels: HashMap<String, u64>,
+            fixups: Vec<Fixup>,
+            stats: Vec<(usize, FnStats)>,
+            uses_alloc: bool,
+        }
+        let chunk_len = (live.len() + threads - 1) / threads;
+        let chunks: Vec<EncChunk> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for part in live.chunks(chunk_len) {
+                handles.push(s.spawn(move || {
+                    let mut enc = Enc::new();
+                    let mut stats: Vec<(usize, FnStats)> = Vec::with_capacity(part.len());
+                    let mut ua_any = false;
+                    for &i in part {
+                        let e = &module.entries[i];
+                        let (st, ua) = encode_one_a64(ctx, module, i, e, &mut enc, os, allow_simd);
+                        ua_any |= ua;
+                        stats.push((i, st));
+                    }
+                    EncChunk { buf: enc.buf, labels: enc.labels, fixups: enc.fixups, stats, uses_alloc: ua_any }
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let is_fresh = |name: &str| -> bool {
+            name.len() > 3 && name.starts_with("__h") && name[3..].bytes().all(|b| b.is_ascii_digit())
         };
+        for (ci, ch) in chunks.into_iter().enumerate() {
+            uses_alloc |= ch.uses_alloc;
+            for (i, st) in ch.stats {
+                per_fn[i] = st;
+            }
+            let base = enc.buf.len() as u64;
+            enc.buf.extend_from_slice(&ch.buf);
+            let suffix = format!("_p{}", ci);
+            for mut fx in ch.fixups {
+                fx.off += base as u32;
+                if is_fresh(&fx.sym) {
+                    fx.sym.push_str(&suffix);
+                }
+                enc.fixups.push(fx);
+            }
+            for (name, off) in ch.labels {
+                let key = if is_fresh(&name) { format!("{}{}", name, suffix) } else { name };
+                enc.labels.insert(key, off + base);
+            }
+        }
     }
     // Entry sequence + trap stubs per OS.
     match os {

@@ -21,14 +21,14 @@ pub struct Ins {
     pub op: Op,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum AluOp {
     Add, Sub, Mul, Div, // trapping
     AddW, SubW, MulW, // wrapping
     AddS, SubS, MulS, // saturating
     Shl, Lsr, Asr, And, Or, Xor,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum CmpOp {
     Lt, Gt, Le, Ge, Eq, Ne,
 }
@@ -115,6 +115,74 @@ impl IrFn {
 }
 
 impl Op {
+    /// Allocation-free operand visit (hot-path twin of `operands`).
+    pub fn for_each_operand(&self, f: &mut impl FnMut(ValId)) {
+        match self {
+            Op::Copy(a) | Op::Cast { a, .. } | Op::Bswap { a, .. } => f(*a),
+            Op::Load(_) | Op::ConstI(_) | Op::ConstF(_) | Op::ConstBool(_) | Op::Fence | Op::Trap => {}
+            Op::Store(_, a) => f(*a),
+            Op::Alu { a, b, .. } | Op::Cmp { a, b, .. } => {
+                f(*a);
+                f(*b);
+            }
+            Op::Sel { c, a, b } => {
+                f(*c);
+                f(*a);
+                f(*b);
+            }
+            Op::Call { args, .. } => {
+                for a in args {
+                    f(*a);
+                }
+            }
+            Op::FieldLd { obj, .. } | Op::BitLd { obj, .. } => f(*obj),
+            Op::FieldSt { obj, val, .. } | Op::BitSt { obj, val, .. } => {
+                f(*obj);
+                f(*val);
+            }
+            Op::IndexLd { base, idx, len } => {
+                f(*base);
+                f(*idx);
+                if let Some(l) = len {
+                    f(*l);
+                }
+            }
+            Op::IndexSt { base, idx, len, val } => {
+                f(*base);
+                f(*idx);
+                f(*val);
+                if let Some(l) = len {
+                    f(*l);
+                }
+            }
+            Op::MakeStruct { vals, .. } => {
+                for v in vals {
+                    f(*v);
+                }
+            }
+            Op::MakeSum { payload, .. } => {
+                if let Some(p) = payload {
+                    f(*p);
+                }
+            }
+            Op::Untag { sum } => f(*sum),
+            Op::Payload { sum, .. } => f(*sum),
+            Op::Len { base } => f(*base),
+            Op::Slice { base, len } => {
+                f(*base);
+                f(*len);
+            }
+            Op::Alloc { len, .. } => f(*len),
+            Op::Addr { place } => match place {
+                AddrPlace::Slot(_) => {}
+                AddrPlace::Index { base, idx } => {
+                    f(*base);
+                    f(*idx);
+                }
+                AddrPlace::Field { base, .. } => f(*base),
+            },
+        }
+    }
     pub fn operands(&self) -> Vec<ValId> {
         match self {
             Op::Copy(a) | Op::Cast { a, .. } | Op::Bswap { a, .. } => vec![*a],
@@ -206,11 +274,14 @@ pub fn fold(ctx: &Ctx, f: &mut IrFn) {
     let get = |cs: &Vec<Option<CVal>>, v: ValId| cs.get(v.0 as usize).copied().flatten();
     for b in 0..f.blocks.len() {
         for i in 0..f.blocks[b].ops.len() {
-            let ins = f.blocks[b].ops[i].clone();
-            let res = ins.res;
-            let mut replace: Option<Op> = None;
-            let mut cres: Option<CVal> = None;
-            match &ins.op {
+            // Compute under an immutable borrow, then apply: avoids
+            // cloning every instruction (and its Vec operands).
+            let (res, replace, cres) = {
+                let ins = &f.blocks[b].ops[i];
+                let res = ins.res;
+                let mut replace: Option<Op> = None;
+                let mut cres: Option<CVal> = None;
+                match &ins.op {
                 Op::ConstI(v) => cres = Some(CVal::I(*v as u64)),
                 Op::ConstF(v) => cres = Some(CVal::F(*v)),
                 Op::ConstBool(v) => cres = Some(CVal::I(if *v { 1 } else { 0 })),
@@ -263,7 +334,9 @@ pub fn fold(ctx: &Ctx, f: &mut IrFn) {
                     }
                 }
                 _ => {}
-            }
+                }
+                (res, replace, cres)
+            };
             if let Some(op2) = replace {
                 f.blocks[b].ops[i].op = op2;
             }
@@ -384,35 +457,51 @@ fn fold_cast(ctx: &Ctx, to: TypeId, from_ty: TypeId, a: Option<CVal>) -> Option<
 
 /// Dead-code elimination: pure ops whose result is unused are removed.
 pub fn dce(f: &mut IrFn) {
+    // Worklist marking from roots (terminator operands + operands of
+    // side-effecting instructions), expanding through def sites. This
+    // reaches the same least fixpoint as the former repeated whole-CFG
+    // scans in one O(ops) pass over the def-use graph.
     let mut live = vec![false; f.vals.len()];
-    loop {
-        let mut changed = false;
-        let mark = |v: ValId, live: &mut Vec<bool>, changed: &mut bool| {
-            let i = v.0 as usize;
-            if i < live.len() && !live[i] {
-                live[i] = true;
-                *changed = true;
-            }
-        };
-        for blk in &f.blocks {
-            if let Some(t) = &blk.term {
-                match t {
-                    Term::Ret(v) => mark(*v, &mut live, &mut changed),
-                    Term::Br { cond, .. } => mark(*cond, &mut live, &mut changed),
-                    Term::Jmp(_) => {}
-                }
-            }
-            for ins in &blk.ops {
-                let keep = ins.op.side_effect() || ins.res.map_or(false, |r| live[r.0 as usize]);
-                if keep {
-                    for v in ins.op.operands() {
-                        mark(v, &mut live, &mut changed);
-                    }
+    let mut def: Vec<Option<(usize, usize)>> = vec![None; f.vals.len()];
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        for (ii, ins) in blk.ops.iter().enumerate() {
+            if let Some(r) = ins.res {
+                let i = r.0 as usize;
+                if i < def.len() && def[i].is_none() {
+                    def[i] = Some((bi, ii));
                 }
             }
         }
-        if !changed {
-            break;
+    }
+    fn seed(v: ValId, live: &[bool], work: &mut Vec<ValId>) {
+        let i = v.0 as usize;
+        if i < live.len() && !live[i] {
+            work.push(v);
+        }
+    }
+    let mut work: Vec<ValId> = Vec::new();
+    for blk in &f.blocks {
+        if let Some(t) = &blk.term {
+            match t {
+                Term::Ret(v) => seed(*v, &live, &mut work),
+                Term::Br { cond, .. } => seed(*cond, &live, &mut work),
+                Term::Jmp(_) => {}
+            }
+        }
+        for ins in &blk.ops {
+            if ins.op.side_effect() {
+                ins.op.for_each_operand(&mut |v| seed(v, &live, &mut work));
+            }
+        }
+    }
+    while let Some(v) = work.pop() {
+        let i = v.0 as usize;
+        if i >= live.len() || live[i] {
+            continue;
+        }
+        live[i] = true;
+        if let Some((bi, ii)) = def[i] {
+            f.blocks[bi].ops[ii].op.for_each_operand(&mut |o| seed(o, &live, &mut work));
         }
     }
     for blk in f.blocks.iter_mut() {
