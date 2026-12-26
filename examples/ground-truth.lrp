@@ -1,0 +1,26 @@
+;; Stage-0 macro: quasiquote `, unquote $, splice $@
+(meta with [(name expr) & body]
+  `(do (def $name $expr) (defer (close ^$name)) $@body))
+
+(meta guarded-cell [init pred]
+  (let [c (cell init)]
+    (list (fn [] (read c))
+          (fn [cand] (if (pred cand) (swap c cand) 'rejected)))))
+
+(type pte :tight (present u1) (rw u1) (user u1) (flags u9) (pfn u40) (res u12))
+(type entity (alive u1) (team u2) (kind u5) (id usize))
+(type pkt (magic u32le) (kind u8) (_ u8) (len u16le) (ts u64le))
+
+(fn fib [(n u64)] u64
+  (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
+
+(fn step [(n u32) (~p (soa n part)) (v (soa n part)) (dt f32)] ()
+  (for i n (set (p i) (+ (p i) (* (v i) dt)))))
+
+(fn copy-file [(path [u8]) (~fs Fs)] (() | Err)
+  (with (f (open path ~fs)?)
+    (read-all f)))
+
+(const sin-lut [256]f32 :section ".rodata" #(build-sin-table 256))
+
+#raw{select name from users where active}
