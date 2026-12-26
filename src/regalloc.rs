@@ -31,6 +31,14 @@ pub enum Abi {
     /// Windows x64 (Microsoft ABI): int args rcx,rdx,r8,r9; xmm0-3;
     /// 32-byte shadow space; NO red zone; xmm6-15 callee-saved.
     Win64,
+    /// AAPCS64 (Linux/macOS ARM64): independent int/float arg counters
+    /// (x0-x7 / v0-v7), stack args in 8-byte slots (Darwin packs
+    /// sub-32-bit stack args at natural alignment — a macOS-only
+    /// wrinkle the AArch64 emitter handles via its OS flavour).
+    AAPCS64,
+    /// Windows ARM64: single positional arg counter (position decides
+    /// register class, first 8 in x0-x7/v0-v7), no shadow space.
+    WinArm64,
 }
 
 /// Target register pools. `scratch_*` are reserved temporaries the emitter
@@ -86,6 +94,27 @@ impl RegSet {
             callee_xmm: (6..14).collect(),
             int_params: vec![RCX, RDX, R8, R9],
             float_params: (0..4).collect(),
+        }
+    }
+    /// AArch64 (AAPCS64 / Windows ARM64): caller-saved x0-x15,
+    /// callee-saved x19-x28; x16/x17 reserved scratch, x18 NEVER in
+    /// the pool (platform-reserved on macOS/Windows; kept out on
+    /// Linux too), x29 (fp) / x30 (lr) excluded. SIMD: v0-v7 and
+    /// v16-v29 allocatable, v30/v31 scratch; v8-v15 untouched
+    /// (callee-saved low halves on AAPCS64 — the emitter simply never
+    /// allocates them, keeping full-width NEON values call-safe).
+    pub fn aarch64(abi: Abi) -> RegSet {
+        RegSet {
+            abi,
+            gpr: (0..16).chain(19..29).collect(),
+            xmm: (0..8).chain(16..30).collect(),
+            scratch_gpr: [16, 17],
+            scratch_xmm: [30, 31],
+            caller_gpr: (0..16).collect(),
+            callee_gpr: (19..29).collect(),
+            callee_xmm: Vec::new(),
+            int_params: (0..8).collect(),
+            float_params: (0..8).collect(),
         }
     }
     pub fn is_callee(&self, r: u8) -> bool {

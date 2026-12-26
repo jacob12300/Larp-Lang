@@ -61,6 +61,7 @@ pub enum Op {
     Alloc { ty: TypeId, len: ValId },
     Addr { place: AddrPlace },
     Bswap { a: ValId, ty: TypeId },
+    Fence,
     Trap,
 }
 
@@ -117,7 +118,7 @@ impl Op {
     pub fn operands(&self) -> Vec<ValId> {
         match self {
             Op::Copy(a) | Op::Cast { a, .. } | Op::Bswap { a, .. } => vec![*a],
-            Op::Load(_) | Op::ConstI(_) | Op::ConstF(_) | Op::ConstBool(_) | Op::Trap => Vec::new(),
+            Op::Load(_) | Op::ConstI(_) | Op::ConstF(_) | Op::ConstBool(_) | Op::Fence | Op::Trap => Vec::new(),
             Op::Store(_, a) => vec![*a],
             Op::Alu { a, b, .. } | Op::Cmp { a, b, .. } => vec![*a, *b],
             Op::Sel { c, a, b } => vec![*c, *a, *b],
@@ -152,7 +153,7 @@ impl Op {
         // Trapping ALU ops and bounds-checked loads must execute even
         // when their result is dead, or optimizers that drop the use
         // (folding, DCE) would silently remove the trap.
-        matches!(self, Op::Store(..) | Op::IndexSt { .. } | Op::Call { .. } | Op::Trap | Op::Alloc { .. } | Op::Addr { .. })
+        matches!(self, Op::Store(..) | Op::IndexSt { .. } | Op::Call { .. } | Op::Fence | Op::Trap | Op::Alloc { .. } | Op::Addr { .. })
             || matches!(self, Op::Alu { op: AluOp::Add | AluOp::Sub | AluOp::Mul | AluOp::Div, .. })
             || matches!(self, Op::IndexLd { len: Some(_), .. })
     }

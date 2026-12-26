@@ -1,4 +1,4 @@
-//! Minimal spec-compliant PE32+ (Windows x64) writer. Zero external
+//! Minimal spec-compliant PE32+ (Windows x64 / arm64) writer. Zero external
 //! linker: a fixed image base (DYNAMIC_BASE clear, so no `.reloc`
 //! section is needed), 512-byte file alignment, 4 KiB section
 //! alignment, subsystem WINDOWS_CUI. Sections: `.text` (entry stub +
@@ -8,7 +8,7 @@
 //!
 //! The entry stub calls the LAR entry function (Win64 ABI), moves its
 //! i32 result to rcx, and tail-jumps through the IAT to ExitProcess.
-use crate::elf::{ObjectFile, SymVal};
+use crate::elf::{FixupKind, ObjectFile, SymVal};
 
 const IMAGE_BASE: u64 = 0x1400_0000;
 const SECTION_ALIGN: u64 = 0x1000;
@@ -31,6 +31,15 @@ fn put64(b: &mut [u8], off: usize, v: u64) {
 
 /// Assemble a complete PE32+ image from a compiled object.
 pub fn write_pe(obj: &ObjectFile) -> Vec<u8> {
+    write_pe_inner(obj, false)
+}
+
+/// Assemble a complete PE32+ image for Windows arm64.
+pub fn write_pe_aarch64(obj: &ObjectFile) -> Vec<u8> {
+    write_pe_inner(obj, true)
+}
+
+fn write_pe_inner(obj: &ObjectFile, arm64: bool) -> Vec<u8> {
     // Imports needed by fixup symbols: ExitProcess always (entry stub +
     // trap stubs), VirtualAlloc when the Win64 alloc stub was linked.
     let needs_valloc = obj.fixups.iter().any(|f| f.sym == "__imp_VirtualAlloc");
@@ -58,7 +67,7 @@ pub fn write_pe(obj: &ObjectFile) -> Vec<u8> {
     let idata_len = dll_name_off + b"kernel32.dll\0".len() as u64;
 
     // ---- section RVAs --------------------------------------------------
-    let stub_len: u64 = 14; // E8 rel32 / 48 89 C1 / FF 25 disp32
+    let stub_len: u64 = if arm64 { 24 } else { 14 }; // x64: call/mov/jmp*IAT; arm64: bl/mov/adrp/add/ldr/br
     let text_vsize = stub_len + obj.code.len() as u64;
     let text_raw = align_up(text_vsize, FILE_ALIGN);
     let rdata_rva = TEXT_RVA + align_up(text_vsize, SECTION_ALIGN);
@@ -95,7 +104,7 @@ pub fn write_pe(obj: &ObjectFile) -> Vec<u8> {
     // PE signature + COFF header.
     out[128..132].copy_from_slice(b"PE\0\0");
     let coff = 132;
-    put16(&mut out, coff, 0x8664); // Machine: AMD64
+    put16(&mut out, coff, if arm64 { 0xAA64 } else { 0x8664 }); // Machine: ARM64 / AMD64
     put16(&mut out, coff + 2, nsects);
     put32(&mut out, coff + 4, 0); // TimeDateStamp: deterministic
     put32(&mut out, coff + 12, 0); // NumberOfSymbols
@@ -158,18 +167,40 @@ pub fn write_pe(obj: &ObjectFile) -> Vec<u8> {
         _ => 0,
     };
     let text_base = text_ptr as usize;
-    // call main
-    out[text_base] = 0xE8;
-    let rel_main = (stub_len + main_off) as i64 - 5;
-    out[text_base + 1..text_base + 5].copy_from_slice(&(rel_main as i32).to_le_bytes());
-    // mov rcx, rax
-    out[text_base + 5..text_base + 8].copy_from_slice(&[0x48, 0x89, 0xC1]);
-    // jmp [rip+__imp_ExitProcess]
-    out[text_base + 8] = 0xFF;
-    out[text_base + 9] = 0x25;
     let iat_exit = iat_rva; // ExitProcess is imports[0]
-    let rel_iat = iat_exit as i64 - (TEXT_RVA + stub_len) as i64;
-    out[text_base + 10..text_base + 14].copy_from_slice(&(rel_iat as i32).to_le_bytes());
+    if arm64 {
+        // bl entry_fn ; mov x0, x0 ; adrp x16, __imp_ExitProcess ;
+        // add x16, x16, #lo12 ; ldr x16, [x16] ; br x16
+        let rel26 = (((stub_len + main_off) as i64) >> 2) as u32 & 0x03FF_FFFF;
+        let adrp_at = TEXT_RVA + 8;
+        let delta = ((iat_exit >> 12) as i64 - (adrp_at >> 12) as i64) as u64;
+        let adrp_w = 0x9000_0010u32
+            | (((delta & 3) as u32) << 29)
+            | ((((delta >> 2) & 0x7_FFFF) as u32) << 5);
+        let words: [u32; 6] = [
+            0x9400_0000 | rel26,
+            0xAA00_03E0,
+            adrp_w,
+            0x9100_0210 | (((iat_exit & 0xFFF) as u32) << 10),
+            0xF940_0210,
+            0xD61F_0200,
+        ];
+        for (i, w) in words.iter().enumerate() {
+            out[text_base + i * 4..text_base + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    } else {
+        // call main
+        out[text_base] = 0xE8;
+        let rel_main = (stub_len + main_off) as i64 - 5;
+        out[text_base + 1..text_base + 5].copy_from_slice(&(rel_main as i32).to_le_bytes());
+        // mov rcx, rax
+        out[text_base + 5..text_base + 8].copy_from_slice(&[0x48, 0x89, 0xC1]);
+        // jmp [rip+__imp_ExitProcess]
+        out[text_base + 8] = 0xFF;
+        out[text_base + 9] = 0x25;
+        let rel_iat = iat_exit as i64 - (TEXT_RVA + stub_len) as i64;
+        out[text_base + 10..text_base + 14].copy_from_slice(&(rel_iat as i32).to_le_bytes());
+    }
     // code blob
     out[text_base + stub_len as usize..text_base + stub_len as usize + obj.code.len()]
         .copy_from_slice(&obj.code);
@@ -188,9 +219,45 @@ pub fn write_pe(obj: &ObjectFile) -> Vec<u8> {
     };
     for fx in &obj.fixups {
         let field_rva = TEXT_RVA + stub_len + fx.off as u64;
-        let rel = resolve(&fx.sym) as i64 - (field_rva as i64 + 4);
+        let target = resolve(&fx.sym);
         let at = text_base + stub_len as usize + fx.off as usize;
-        out[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+        if arm64 {
+            match fx.kind {
+                FixupKind::PcRel26 => {
+                    let rel = (((target as i64 - field_rva as i64) >> 2) as u32) & 0x03FF_FFFF;
+                    let mut w = u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+                    w |= rel;
+                    out[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                }
+                FixupKind::PcRel19 => {
+                    let rel = ((((target as i64 - field_rva as i64) >> 2) as u32) & 0x7_FFFF) << 5;
+                    let mut w = u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+                    w |= rel;
+                    out[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                }
+                FixupKind::AdrpPage21 => {
+                    let delta = ((target >> 12) as i64 - (field_rva >> 12) as i64) as u64;
+                    let mut w = u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+                    w |= (((delta & 3) as u32) << 29) | ((((delta >> 2) & 0x7_FFFF) as u32) << 5);
+                    out[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                }
+                FixupKind::AdrpLo12 => {
+                    let mut w = u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+                    w |= ((target & 0xFFF) as u32) << 10;
+                    out[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                }
+                FixupKind::PcRel32 => {
+                    let rel = (target as i64 - (field_rva as i64 + 4)) as i32;
+                    out[at..at + 4].copy_from_slice(&rel.to_le_bytes());
+                }
+                FixupKind::Reloc64 => {
+                    out[at..at + 8].copy_from_slice(&(IMAGE_BASE + target).to_le_bytes());
+                }
+            }
+        } else {
+            let rel = target as i64 - (field_rva as i64 + 4);
+            out[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+        }
     }
 
     // ---- .rdata ---------------------------------------------------------

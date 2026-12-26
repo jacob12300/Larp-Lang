@@ -215,6 +215,10 @@ fn ev_form(ctx: &mut Ctx, expr: SexpId, env: EnvId, mut handler: Option<&mut Han
                 }
                 return Ok(last);
             }
+            "fence" => {
+                if elems.len() > 2 { return Err(bad_form(span, "fence takes at most one mode argument")); }
+                return Ok(NIL_VAL);
+            }
             "def" => {
                 if elems.len() != 3 { return Err(bad_form(span, "def needs name expr")); }
                 let s = ctx.sym_of(elems[1]).ok_or_else(|| bad_form(span, "def name must be a symbol"))?;

@@ -192,6 +192,7 @@ fn parse_pe(b: &[u8]) -> Pe {
         sections,
         imports: Vec::new(),
     };
+    assert_eq!(pe2.opt_magic, 0x20b, "PE32+ optional header magic");
     if imp_rva != 0 {
         let mut io = pe2.rva_off(imp_rva);
         loop {

@@ -93,7 +93,7 @@ impl Enc {
         format!("__h{}", self.fresh)
     }
     fn fixup_here(&mut self, sym: &str) {
-        self.fixups.push(Fixup { off: self.buf.len() as u32, sym: sym.to_string() });
+        self.fixups.push(Fixup { off: self.buf.len() as u32, sym: sym.to_string(), kind: crate::elf::FixupKind::PcRel32 });
         self.e4(0);
     }
     fn jmp(&mut self, sym: &str) {
@@ -615,21 +615,19 @@ fn bitld_dyn(e: &mut Enc, base: u8, pos: u8, bits: u32, signed: bool, dst: u8) {
     shift_cl(e, SHL, RAX);
     alu_rr(e, 0x09, RDX, RAX);
     e.mark(&done);
-    // Result is in RDX; stack (top→) saved RDX, RCX, RAX. Move the result
-    // to a scratch register first (dst may alias RDX), then pop in reverse.
+    // Result is in RDX; stack (top→) saved RDX, RCX, RAX. The result must
+    // be parked in memory BELOW the saved block: moving it into `dst`
+    // before the pops is wrong whenever dst is RAX/RCX/RDX, because the
+    // pops then overwrite dst with the saved values. Park, restore by
+    // load, reload into dst, drop the whole block.
     let tmp = if dst == R10 { R11 } else { R10 };
-    if dst != RDX {
-        mov_rr(e, dst, RDX);
-        pop_r(e, RDX);
-        pop_r(e, RCX);
-        pop_r(e, RAX);
-    } else {
-        mov_rr(e, R11, RDX);
-        pop_r(e, RDX);
-        pop_r(e, RCX);
-        pop_r(e, RAX);
-        mov_rr(e, dst, R11);
-    }
+    sub_rsp(e, 8);
+    mov_m_r(e, &Mem::Off(RSP, 0), RDX);
+    mov_r_m(e, RDX, &Mem::Off(RSP, 8));
+    mov_r_m(e, RCX, &Mem::Off(RSP, 16));
+    mov_r_m(e, RAX, &Mem::Off(RSP, 24));
+    mov_r_m(e, dst, &Mem::Off(RSP, 0));
+    add_rsp(e, 32);
     clean_bits(e, dst, bits, signed, tmp);
 }
 
@@ -715,7 +713,7 @@ const S2: u8 = R11;
 const GPR_ARGS: [u8; 6] = [RDI, RSI, RDX, RCX, R8, R9];
 
 #[derive(Clone, Copy, PartialEq)]
-enum ArgLoc {
+pub(crate) enum ArgLoc {
     Gpr(u8),
     Xmm(u8),
     Stack(u32), // index among stack-passed args, in order
@@ -795,19 +793,20 @@ fn build_arg_locs(ctx: &Ctx, params: &[ParamInfo], sret: bool, abi: Abi) -> Vec<
                 push(&mut out, is_xmm, &mut pos, &mut si);
             }
         }
+        Abi::AAPCS64 | Abi::WinArm64 => unreachable!("x86-64 arg locs for an AArch64 ABI"),
     }
     out
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum ColKind {
+pub(crate) enum ColKind {
     Packed(u32),
     Slot(u32),
     F32,
     F64,
 }
 
-fn col_kind(_ctx: &Ctx, si: &ScalarInfo, tight: bool) -> ColKind {
+pub(crate) fn col_kind(_ctx: &Ctx, si: &ScalarInfo, tight: bool) -> ColKind {
     if si.float {
         return if si.bits == 32 { ColKind::F32 } else { ColKind::F64 };
     }
@@ -818,7 +817,7 @@ fn col_kind(_ctx: &Ctx, si: &ScalarInfo, tight: bool) -> ColKind {
     }
 }
 
-fn soa_columns(ctx: &Ctx, elem: TypeId, tight: bool) -> Vec<ColKind> {
+pub(crate) fn soa_columns(ctx: &Ctx, elem: TypeId, tight: bool) -> Vec<ColKind> {
     match &ctx.types[elem.0 as usize] {
         TypeInfo::Scalar(si) => vec![col_kind(ctx, si, tight)],
         TypeInfo::Struct(st) => st
@@ -1164,7 +1163,19 @@ impl<'a> FnGen<'a> {
             return;
         }
         if si.wire.is_none() && (si.bits < 8 || f.bit_off % 8 != 0) {
-            bitld_mem(self.enc, base, f.bit_off, si.bits, si.signed, d, tmp);
+            // bitld_mem needs base/dst/tmp mutually distinct (the second
+            // word load would otherwise read through the result register).
+            let (dd, tt) = if d != base && d != tmp {
+                (d, tmp)
+            } else {
+                let dd = [S2, RAX, RBX, RDX].into_iter().find(|r| *r != base && *r != d).unwrap();
+                let tt = [S2, RAX, RBX, RDX].into_iter().find(|r| *r != base && *r != dd).unwrap();
+                (dd, tt)
+            };
+            bitld_mem(self.enc, base, f.bit_off, si.bits, si.signed, dd, tt);
+            if dd != d {
+                mov_rr(self.enc, d, dd);
+            }
             return;
         }
         let sz = ((si.bits + 7) / 8) as u32;
@@ -1282,7 +1293,16 @@ impl<'a> FnGen<'a> {
                 self.load_gpr(self.val_var(idx), RCX);
                 imul_imm(self.enc, RCX, RCX, bits as i32);
                 bitld_dyn(self.enc, colptr, RCX, bits, si.signed, d);
-                pop_r(self.enc, RCX);
+                // Popping straight into RCX would clobber a result whose
+                // dst is RCX (the saved RCX is dead then: the result is
+                // what the caller wants in RCX): discard the restore
+                // into the other scratch reg instead.
+                if d == RCX {
+                    let park = if colptr == R10 { R11 } else { R10 };
+                    pop_r(self.enc, park);
+                } else {
+                    pop_r(self.enc, RCX);
+                }
                 if let Src::Xmm(_) = out {
                     // unreachable: packed cols are ints
                 }
@@ -1292,7 +1312,12 @@ impl<'a> FnGen<'a> {
                 push_r(self.enc, RCX);
                 self.load_gpr(self.val_var(idx), RCX);
                 mov_r_m(self.enc, d, &Mem::Idx { base: colptr, index: RCX, scale: 8, disp: 0 });
-                pop_r(self.enc, RCX);
+                if d == RCX {
+                    let park = if colptr == R10 { R11 } else { R10 };
+                    pop_r(self.enc, park);
+                } else {
+                    pop_r(self.enc, RCX);
+                }
                 let tmp = if d == S1 { S2 } else { S1 };
                 clean_bits(self.enc, d, bits, si.signed, tmp);
             }
@@ -1804,6 +1829,12 @@ impl<'a> FnGen<'a> {
                 let s = self.tsym("overflow");
                 self.enc.jmp(&s);
             }
+            Op::Fence => {
+                // MFENCE: full fence (safe over-approximation of acq/rel).
+                self.enc.e1(0x0F);
+                self.enc.e1(0xAE);
+                self.enc.e1(0xF0);
+            }
             Op::ConstBool(b) => {
                 if let Some(r) = ins.res {
                     let d = self.res_work_gpr(r);
@@ -1946,7 +1977,18 @@ impl<'a> FnGen<'a> {
                     self.var_ptr(ov, S1);
                     let d = self.res_work_gpr(r);
                     let signed = scalar_of(self.ctx, *ty).map_or(false, |s| s.signed);
-                    bitld_mem(self.enc, S1, *bit_off, *bits, signed, d, S2);
+                    // bitld_mem needs base(S1)/dst/tmp distinct.
+                    let (dd, tt) = if d == S1 {
+                        (S2, RAX)
+                    } else if d == S2 {
+                        (RAX, S2)
+                    } else {
+                        (d, S2)
+                    };
+                    bitld_mem(self.enc, S1, *bit_off, *bits, signed, dd, tt);
+                    if dd != d {
+                        mov_rr(self.enc, d, dd);
+                    }
                     self.finish_gpr(r, d);
                 }
             }
@@ -3090,7 +3132,7 @@ impl<'a> FnGen<'a> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-enum VExpr {
+pub(crate) enum VExpr {
     Field { slot: u32, col: usize },
     Scalar { slot: u32 },
     InvSlot(u32),
@@ -3100,23 +3142,23 @@ enum VExpr {
 }
 
 #[derive(Clone)]
-struct VGroup {
-    dest_slot: u32,
-    dest_col: usize,
-    expr: VExpr,
+pub(crate) struct VGroup {
+    pub(crate) dest_slot: u32,
+    pub(crate) dest_col: usize,
+    pub(crate) expr: VExpr,
 }
 
 #[derive(Clone)]
-struct SimdPlan {
-    ivar_slot: u32,
-    bound: ValId,
-    lanes: u32,
-    bits: u32,
-    end_block: usize,
-    groups: Vec<VGroup>,
+pub(crate) struct SimdPlan {
+    pub(crate) ivar_slot: u32,
+    pub(crate) bound: ValId,
+    pub(crate) lanes: u32,
+    pub(crate) bits: u32,
+    pub(crate) end_block: usize,
+    pub(crate) groups: Vec<VGroup>,
 }
 
-fn detect_simd(ctx: &Ctx, ir: &IrFn) -> std::collections::HashMap<usize, SimdPlan> {
+pub(crate) fn detect_simd(ctx: &Ctx, ir: &IrFn) -> std::collections::HashMap<usize, SimdPlan> {
     let mut out: std::collections::HashMap<usize, SimdPlan> = std::collections::HashMap::new();
     // def[v] = (block, op index)
     let mut def: Vec<Option<(usize, usize)>> = vec![None; ir.vals.len()];
@@ -3670,7 +3712,7 @@ impl<'a> FnGen<'a> {
 // Whole-program native compilation
 // ---------------------------------------------------------------------------
 
-fn reachable_fns(ctx: &Ctx, module: &Module, entry: &str) -> LResult<(Vec<usize>, usize)> {
+pub(crate) fn reachable_fns(ctx: &Ctx, module: &Module, entry: &str) -> LResult<(Vec<usize>, usize)> {
     let mut entry_idx: Option<usize> = None;
     for (i, e) in module.entries.iter().enumerate() {
         if ctx.sym_name(e.name) == entry {
@@ -3750,6 +3792,7 @@ pub fn compile_native_entry(
         let set = match abi {
             Abi::SysV => RegSet::sysv_amd64(),
             Abi::Win64 => RegSet::win64_amd64(),
+            Abi::AAPCS64 | Abi::WinArm64 => unreachable!("x86-64 codegen for an AArch64 ABI")
         };
         let (spills, simd_loops, frame_bytes, g_uses_alloc) = {
             let mut g = FnGen {
@@ -3922,7 +3965,7 @@ fn op_can_trap(op: &Op) -> bool {
 
 /// Serialize a fixed-array-of-scalars constant to its little-endian
 /// in-memory layout. Returns None for non-array/non-scalar constants.
-fn serialize_const_array(ctx: &Ctx, ci: &ConstInfo) -> Option<Vec<u8>> {
+pub(crate) fn serialize_const_array(ctx: &Ctx, ci: &ConstInfo) -> Option<Vec<u8>> {
     let (len, elem) = match &ctx.types[ci.ty.0 as usize] {
         TypeInfo::Fixed { len, elem } => (*len, *elem),
         _ => return None,
@@ -3992,7 +4035,7 @@ fn write_const_bits(ctx: &Ctx, ty: TypeId, val: &ConstVal, bit_off: u64, buf: &m
     }
 }
 
-fn live_name_index(ctx: &Ctx, module: &Module, name: &str) -> usize {
+pub(crate) fn live_name_index(ctx: &Ctx, module: &Module, name: &str) -> usize {
     module
         .entries
         .iter()

@@ -192,23 +192,58 @@ fn main() {
                     "main".to_string()
                 }
             });
-            let win_target = match opts.target.as_deref() {
-                None => false,
-                Some("win-x64") => true,
-                Some(other) => fail(format!("ERR|E000|{}:0:0|usage|unknown --target {} (supported: win-x64)", path, other)),
+            enum Target {
+                LinuxX64,
+                WinX64,
+                LinuxArm64,
+                WinArm64,
+                MacArm64,
+            }
+            let target = match opts.target.as_deref() {
+                None | Some("linux-x64") => Target::LinuxX64,
+                Some("win-x64") => Target::WinX64,
+                Some("linux-arm64") => Target::LinuxArm64,
+                Some("win-arm64") => Target::WinArm64,
+                Some("mac-arm64") => Target::MacArm64,
+                Some(other) => fail(format!("ERR|E000|{}:0:0|usage|unknown --target {} (supported: linux-x64, win-x64, linux-arm64, win-arm64, mac-arm64)", path, other)),
             };
-            let abi = if win_target { larp::regalloc::Abi::Win64 } else { larp::regalloc::Abi::SysV };
-            let (obj, _stats) = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding, !opts.no_opt, abi) {
-                Ok(o) => o,
-                Err(e) => fail(e.line(&ctx)),
-            };
-            let bytes = if win_target {
-                larp::pe::write_pe(&obj)
-            } else {
-                elf::assemble(&obj, opts.freestanding)
+            let is_win = matches!(target, Target::WinX64 | Target::WinArm64);
+            let bytes = match target {
+                Target::LinuxX64 | Target::WinX64 => {
+                    let abi = if matches!(target, Target::WinX64) {
+                        larp::regalloc::Abi::Win64
+                    } else {
+                        larp::regalloc::Abi::SysV
+                    };
+                    let (obj, _stats) = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding, !opts.no_opt, abi) {
+                        Ok(o) => o,
+                        Err(e) => fail(e.line(&ctx)),
+                    };
+                    if matches!(target, Target::WinX64) {
+                        larp::pe::write_pe(&obj)
+                    } else {
+                        elf::assemble(&obj, opts.freestanding)
+                    }
+                }
+                Target::LinuxArm64 | Target::WinArm64 | Target::MacArm64 => {
+                    let os = match target {
+                        Target::LinuxArm64 => larp::a64::A64Os::Linux,
+                        Target::WinArm64 => larp::a64::A64Os::Windows,
+                        _ => larp::a64::A64Os::Darwin,
+                    };
+                    let (obj, _stats) = match larp::a64::compile_aarch64_entry(&ctx, &module, &entry, os, !opts.no_opt) {
+                        Ok(o) => o,
+                        Err(e) => fail(e.line(&ctx)),
+                    };
+                    match os {
+                        larp::a64::A64Os::Linux => elf::assemble_arch(&obj, opts.freestanding, 183),
+                        larp::a64::A64Os::Windows => larp::pe::write_pe_aarch64(&obj),
+                        larp::a64::A64Os::Darwin => larp::macho::write_macho(&obj),
+                    }
+                }
             };
             let out_path = opts.out.clone().unwrap_or_else(|| {
-                if win_target {
+                if is_win {
                     default_out_exe(&path)
                 } else {
                     default_out(&path)

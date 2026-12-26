@@ -128,11 +128,13 @@ impl<'a> Emitter<'a> {
     fn fn_name(&self, e: &FnInfo) -> String {
         format!("larp_{}", sanitize(self.ctx.sym_name(e.name)))
     }
-    fn slot_name(&self, s: &SlotInfo) -> String {
-        format!("v_{}", sanitize(self.ctx.sym_name(s.name)))
+    fn slot_name(&self, idx: usize, s: &SlotInfo) -> String {
+        // Uniquified by slot index: distinct bindings may share a source
+        // name (sequential lets), and C forbids redeclaring them.
+        format!("v_{}_{}", sanitize(self.ctx.sym_name(s.name)), idx)
     }
-    fn param_decl(&self, p: &ParamInfo, with_name: bool) -> String {
-        let nm = if with_name { format!(" {}", format!("v_{}", sanitize(self.ctx.sym_name(p.name)))) } else { String::new() };
+    fn param_decl(&self, i: usize, p: &ParamInfo, with_name: bool) -> String {
+        let nm = if with_name { format!(" {}", format!("v_{}_{}", sanitize(self.ctx.sym_name(p.name)), i)) } else { String::new() };
         match &self.ctx.types[p.ty.0 as usize] {
             TypeInfo::Fixed { elem, .. } => {
                 let et = self.cty(*elem);
@@ -403,7 +405,7 @@ impl<'a> Emitter<'a> {
             let params: Vec<String> = if e.params.is_empty() {
                 vec!["void".to_string()]
             } else {
-                e.params.iter().map(|p| self.param_decl(p, e.ir.is_some())).collect()
+                e.params.iter().enumerate().map(|(i, p)| self.param_decl(i, p, e.ir.is_some())).collect()
             };
             let pl = params.join(", ");
             let rt = self.ret_ty(e.ret);
@@ -447,19 +449,18 @@ impl<'a> Emitter<'a> {
         let params: Vec<String> = if e.params.is_empty() {
             vec!["void".to_string()]
         } else {
-            e.params.iter().map(|p| self.param_decl(p, true)).collect()
+            e.params.iter().enumerate().map(|(i, p)| self.param_decl(i, p, true)).collect()
         };
         self.line(&format!("{} {}({}) {{", self.ret_ty(e.ret), self.fn_name(e), params.join(", ")));
         for p in &ir.slots[..e.params.len().min(ir.slots.len())] {
             let _ = p;
         }
         for (i, p) in e.params.iter().enumerate() {
-            let _ = i;
-            let nm = format!("v_{}", sanitize(self.ctx.sym_name(p.name)));
+            let nm = format!("v_{}_{}", sanitize(self.ctx.sym_name(p.name)), i);
             self.line(&format!("(void){};", nm));
         }
-        for slot in ir.slots.iter().skip(e.params.len()) {
-            let nm = self.slot_name(slot);
+        for (j, slot) in ir.slots.iter().enumerate().skip(e.params.len()) {
+            let nm = self.slot_name(j, slot);
             match &self.ctx.types[slot.ty.0 as usize] {
                 TypeInfo::Fixed { len, elem } => {
                     self.line(&format!("{} {}[{}] = {{0}};", self.cty(*elem), nm, len));
@@ -773,7 +774,7 @@ impl<'a> Emitter<'a> {
             }
             Op::Load(slot) => {
                 let si = &ir.slots[*slot as usize];
-                let nm = self.slot_name(si);
+                let nm = self.slot_name(*slot as usize, si);
                 if let Some(d) = res_decl(self, ir, ins) {
                     if matches!(self.ctx.types[si.ty.0 as usize], TypeInfo::Fixed { .. }) {
                         self.line(&format!("memcpy({}, {}, sizeof({}));", d, nm, d));
@@ -786,7 +787,7 @@ impl<'a> Emitter<'a> {
             }
             Op::Store(slot, a) => {
                 let si = &ir.slots[*slot as usize];
-                let nm = self.slot_name(si);
+                let nm = self.slot_name(*slot as usize, si);
                 if matches!(self.ctx.types[si.ty.0 as usize], TypeInfo::Fixed { .. }) {
                     self.line(&format!("memcpy({}, {}, sizeof({}));", nm, tn(*a), nm));
                 } else if si.mode == Mode::Mut {
@@ -1042,7 +1043,7 @@ impl<'a> Emitter<'a> {
                     match place {
                         AddrPlace::Slot(s) => {
                             let si = &ir.slots[*s as usize];
-                            let nm = self.slot_name(si);
+                            let nm = self.slot_name(*s as usize, si);
                             if si.mode == Mode::Mut {
                                 self.line(&format!("{} = (void*){};", d, nm));
                             } else {
@@ -1071,6 +1072,9 @@ impl<'a> Emitter<'a> {
             Op::Trap => {
                 self.line("larp_trap_overflow();");
             }
+            Op::Fence => {
+                self.line("__sync_synchronize();");
+            }
         }
         // unused / unit temps: keep -Wunused-variable quiet
         if let Some(r) = ins.res {
@@ -1097,7 +1101,7 @@ impl<'a> Emitter<'a> {
                 for ins in &b.ops {
                     if ins.res == Some(base) {
                         if let Op::Load(slot) = &ins.op {
-                            return self.slot_name(&ir.slots[*slot as usize]);
+                            return self.slot_name(*slot as usize, &ir.slots[*slot as usize]);
                         }
                     }
                 }

@@ -2068,6 +2068,20 @@ impl<'a> FnCheck<'a> {
                             let ut = unit_ty();
                             return Ok((self.zero_val(ut, span)?, ut));
                         }
+                        "fence" => {
+                            if es.len() > 2 {
+                                return Err(err("E012", span, "arity", "fence takes at most one mode argument".to_string()));
+                            }
+                            if es.len() == 2 {
+                                let ok = self.ctx.sym_of(es[1]).map_or(false, |s| matches!(self.ctx.sym_name(s), "acq" | "rel" | "seq"));
+                                if !ok {
+                                    return Err(err("E104", span, "bad-form", "fence mode must be acq, rel, or seq".to_string()));
+                                }
+                            }
+                            self.stmt_op(Op::Fence);
+                            let ut = unit_ty();
+                            return Ok((self.zero_val(ut, span)?, ut));
+                        }
                         "return" => {
                             if es.len() != 2 {
                                 return Err(err("E012", span, "arity", "return needs one expression".to_string()));

@@ -16,12 +16,24 @@ pub enum SymVal {
     Bss(u64),
 }
 
-/// RIP-relative 32-bit fixup: at `off` in the code blob, store
-/// `sym_vaddr - (field_vaddr + 4)`.
+/// Relocation kinds. `PcRel32` is the x86-64 RIP-relative form
+/// (`target - (field + 4)`); the AArch64 kinds cover B/BL (imm26),
+/// ADRP+ADD page pairs, and absolute 64-bit addresses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FixupKind {
+    PcRel32,
+    PcRel26,
+    PcRel19,
+    AdrpPage21,
+    AdrpLo12,
+    Reloc64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Fixup {
     pub off: u32,
     pub sym: String,
+    pub kind: FixupKind,
 }
 
 #[derive(Clone, Debug)]
@@ -56,6 +68,13 @@ fn put64(b: &mut [u8], off: usize, v: u64) {
 /// folded into the single R+X segment (one PT_LOAD total whenever no
 /// bss is required).
 pub fn assemble(obj: &ObjectFile, _freestanding: bool) -> Vec<u8> {
+    assemble_arch(obj, _freestanding, 0x3e)
+}
+
+/// `assemble` parameterised by ELF machine id (0x3e = EM_X86_64,
+/// 183 = EM_AARCH64). The segment layout is identical; fixup kinds
+/// dispatch on the target ISA.
+pub fn assemble_arch(obj: &ObjectFile, _freestanding: bool, machine: u16) -> Vec<u8> {
     // Rodata rides inside the R+X segment (read-only data, still tiny).
     let has_ro = !obj.rodata.is_empty();
     let has_bss = obj.bss_size > 0;
@@ -104,7 +123,7 @@ pub fn assemble(obj: &ObjectFile, _freestanding: bool) -> Vec<u8> {
     img[6] = 1; // EV_CURRENT
     img[7] = 0; // SYSV
     put16(&mut img, 16, 2); // ET_EXEC
-    put16(&mut img, 18, 0x3e); // EM_X86_64
+    put16(&mut img, 18, machine); // e_machine
     put32(&mut img, 20, 1);
     put64(&mut img, 24, sym_vaddr(&obj.entry));
     put64(&mut img, 32, 64); // e_phoff
@@ -138,9 +157,40 @@ pub fn assemble(obj: &ObjectFile, _freestanding: bool) -> Vec<u8> {
     for fx in &obj.fixups {
         let target = sym_vaddr(&fx.sym);
         let field = code_vaddr + fx.off as u64;
-        let rel = (target as i64).wrapping_sub(field as i64 + 4) as i32;
         let o = fx.off as usize;
-        code[o..o + 4].copy_from_slice(&rel.to_le_bytes());
+        match fx.kind {
+            FixupKind::PcRel32 => {
+                let rel = (target as i64).wrapping_sub(field as i64 + 4) as i32;
+                code[o..o + 4].copy_from_slice(&rel.to_le_bytes());
+            }
+            FixupKind::PcRel26 => {
+                let rel = (target as i64).wrapping_sub(field as i64) >> 2;
+                let mut w = u32::from_le_bytes(code[o..o + 4].try_into().unwrap());
+                w |= (rel as u32) & 0x03FF_FFFF;
+                code[o..o + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            FixupKind::PcRel19 => {
+                let rel = (target as i64).wrapping_sub(field as i64) >> 2;
+                let mut w = u32::from_le_bytes(code[o..o + 4].try_into().unwrap());
+                w |= ((rel as u32) & 0x7_FFFF) << 5;
+                code[o..o + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            FixupKind::AdrpPage21 => {
+                let delta = ((target >> 12) as i64).wrapping_sub((field >> 12) as i64);
+                let mut w = u32::from_le_bytes(code[o..o + 4].try_into().unwrap());
+                w |= (((delta as u64) & 3) as u32) << 29;
+                w |= ((((delta as u64) >> 2) & 0x7_FFFF) as u32) << 5;
+                code[o..o + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            FixupKind::AdrpLo12 => {
+                let mut w = u32::from_le_bytes(code[o..o + 4].try_into().unwrap());
+                w |= ((target & 0xFFF) as u32) << 10;
+                code[o..o + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            FixupKind::Reloc64 => {
+                code[o..o + 8].copy_from_slice(&target.to_le_bytes());
+            }
+        }
     }
     img[code_off as usize..code_off as usize + code.len()].copy_from_slice(&code);
     if !obj.rodata.is_empty() {
