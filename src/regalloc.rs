@@ -22,17 +22,36 @@ pub const R9: u8 = 9;
 pub const R10: u8 = 10;
 pub const R11: u8 = 11;
 
+/// Calling convention of the target being generated for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Abi {
+    /// System V AMD64 (Linux): int args rdi,rsi,rdx,rcx,r8,r9; xmm0-7;
+    /// NO shadow space; red zone present (unused by our frames).
+    SysV,
+    /// Windows x64 (Microsoft ABI): int args rcx,rdx,r8,r9; xmm0-3;
+    /// 32-byte shadow space; NO red zone; xmm6-15 callee-saved.
+    Win64,
+}
+
 /// Target register pools. `scratch_*` are reserved temporaries the emitter
 /// may clobber freely (never allocated), which keeps spill shuffles and
 /// fixed-register instructions (div, shifts, string ops) simple.
 #[derive(Clone, Debug)]
 pub struct RegSet {
+    pub abi: Abi,
     pub gpr: Vec<u8>,
     pub xmm: Vec<u8>,
     pub scratch_gpr: [u8; 2],
     pub scratch_xmm: [u8; 2],
     pub caller_gpr: Vec<u8>,
     pub callee_gpr: Vec<u8>,
+    /// Callee-saved XMM registers (Win64: xmm6-15; the emitter saves and
+    /// restores all of them in every Win64 prologue/epilogue, so the
+    /// allocator may keep call-crossing values there). Empty for SysV.
+    pub callee_xmm: Vec<u8>,
+    /// Argument registers in positional order.
+    pub int_params: Vec<u8>,
+    pub float_params: Vec<u8>,
 }
 
 impl RegSet {
@@ -40,12 +59,33 @@ impl RegSet {
     /// r10/r11 reserved scratch; xmm0-13 allocatable, xmm14/15 scratch.
     pub fn sysv_amd64() -> RegSet {
         RegSet {
+            abi: Abi::SysV,
             gpr: vec![RAX, RCX, RDX, RBX, RSI, RDI, R8, R9, 12, 13, 14, 15],
             xmm: (0..14).collect(),
             scratch_gpr: [R10, R11],
             scratch_xmm: [14, 15],
             caller_gpr: vec![RAX, RCX, RDX, RSI, RDI, R8, R9],
             callee_gpr: vec![RBX, 12, 13, 14, 15],
+            callee_xmm: Vec::new(),
+            int_params: vec![RDI, RSI, RDX, RCX, R8, R9],
+            float_params: (0..8).collect(),
+        }
+    }
+    /// Win64 (Microsoft x64): int args rcx,rdx,r8,r9; float args xmm0-3;
+    /// callee-saved rbx/rdi/rsi/r12-r15 + xmm6-15 (saved by the emitter);
+    /// r10/r11 reserved scratch as on SysV.
+    pub fn win64_amd64() -> RegSet {
+        RegSet {
+            abi: Abi::Win64,
+            gpr: vec![RAX, RCX, RDX, RBX, RSI, RDI, R8, R9, 12, 13, 14, 15],
+            xmm: (0..14).collect(),
+            scratch_gpr: [R10, R11],
+            scratch_xmm: [14, 15],
+            caller_gpr: vec![RAX, RCX, RDX, R8, R9],
+            callee_gpr: vec![RBX, RSI, RDI, 12, 13, 14, 15],
+            callee_xmm: (6..14).collect(),
+            int_params: vec![RCX, RDX, R8, R9],
+            float_params: (0..4).collect(),
         }
     }
     pub fn is_callee(&self, r: u8) -> bool {
@@ -584,7 +624,10 @@ pub fn allocate(f: &IrFn, vc: &VarClass, set: &RegSet) -> AllocOut {
         }
     }
     scan(&mut gpr_ivs, &set.gpr, &set.callee_gpr, true, &|r| Loc::Gpr(r));
-    scan(&mut xmm_ivs, &set.xmm, &[], false, &|r| Loc::Xmm(r));
+    // SysV: every xmm is caller-saved, so call-crossing float values spill
+    // to homes (empty callee pool). Win64: xmm6-13 are callee-saved (the
+    // emitter saves/restores xmm6-15), so crossing intervals may live there.
+    scan(&mut xmm_ivs, &set.xmm, &set.callee_xmm, false, &|r| Loc::Xmm(r));
 
     let mut callee_saved: Vec<u8> = Vec::new();
     for r in &set.callee_gpr {

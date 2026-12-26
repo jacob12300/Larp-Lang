@@ -36,6 +36,8 @@ struct Opts {
     emit_c_flag: bool,
     native: bool,
     no_opt: bool,
+    target: Option<String>,
+    with_eval: bool,
 }
 
 fn main() {
@@ -47,13 +49,16 @@ fn main() {
     if matches!(cmd.as_str(), "spec" | "xray" | "ctx" | "patch") {
         exit(agent::dispatch(&cmd, &args[2..]));
     }
+    if cmd == "live" {
+        exit(larp::live::run_cli(&args[2..]));
+    }
     if args.len() < 3 {
         usage();
     }
     if !matches!(cmd.as_str(), "parse" | "fmt" | "expand" | "eval" | "check" | "emit-c" | "build" | "run") {
         usage();
     }
-    let mut opts = Opts { out: None, freestanding: false, entry: None, emit_c_flag: false, native: false, no_opt: false };
+    let mut opts = Opts { out: None, freestanding: false, entry: None, emit_c_flag: false, native: false, no_opt: false, target: None, with_eval: false };
     let mut path: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
@@ -86,6 +91,17 @@ fn main() {
             "--native" => opts.native = true,
             "--no-opt" => opts.no_opt = true,
             "--opt" => opts.no_opt = false,
+            "--with-eval" => opts.with_eval = true,
+            "--target" => {
+                i += 1;
+                if i >= args.len() {
+                    usage();
+                }
+                opts.target = Some(args[i].clone());
+            }
+            _ if a.starts_with("--target=") => {
+                opts.target = Some(a["--target=".len()..].to_string());
+            }
             _ if a.starts_with('-') => usage(),
             _ => {
                 if path.is_some() {
@@ -100,10 +116,15 @@ fn main() {
         Some(p) => p,
         None => usage(),
     };
-    let src = match std::fs::read_to_string(&path) {
+    let mut src = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) => fail(format!("ERR|E000|{}:0:0|io|{}", path, sanitize(&e.to_string()))),
     };
+    if opts.with_eval {
+        src.push('\n');
+        src.push_str(include_str!("rt.lrp"));
+        src.push('\n');
+    }
     let mut ctx = Ctx::new();
     let forms = match sexpr::parse_file(&mut ctx, &path, &src) {
         Ok(f) => f,
@@ -171,12 +192,28 @@ fn main() {
                     "main".to_string()
                 }
             });
-            let (obj, _stats) = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding, !opts.no_opt) {
+            let win_target = match opts.target.as_deref() {
+                None => false,
+                Some("win-x64") => true,
+                Some(other) => fail(format!("ERR|E000|{}:0:0|usage|unknown --target {} (supported: win-x64)", path, other)),
+            };
+            let abi = if win_target { larp::regalloc::Abi::Win64 } else { larp::regalloc::Abi::SysV };
+            let (obj, _stats) = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding, !opts.no_opt, abi) {
                 Ok(o) => o,
                 Err(e) => fail(e.line(&ctx)),
             };
-            let bytes = elf::assemble(&obj, opts.freestanding);
-            let out_path = opts.out.clone().unwrap_or_else(|| default_out(&path));
+            let bytes = if win_target {
+                larp::pe::write_pe(&obj)
+            } else {
+                elf::assemble(&obj, opts.freestanding)
+            };
+            let out_path = opts.out.clone().unwrap_or_else(|| {
+                if win_target {
+                    default_out_exe(&path)
+                } else {
+                    default_out(&path)
+                }
+            });
             if let Err(e) = std::fs::write(&out_path, &bytes) {
                 fail(format!("ERR|E000|{}:0:0|io|{}", path, sanitize(&e.to_string())));
             }
@@ -197,7 +234,7 @@ fn main() {
                     opt::optimize_module(&ctx, &mut module);
                 }
                 let entry = opts.entry.clone().unwrap_or_else(|| "main".to_string());
-                let (obj, _stats) = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding, !opts.no_opt) {
+                let (obj, _stats) = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding, !opts.no_opt, larp::regalloc::Abi::SysV) {
                     Ok(o) => o,
                     Err(e) => fail(e.line(&ctx)),
                 };
@@ -264,4 +301,7 @@ fn default_out(src_path: &str) -> String {
     let p = std::path::Path::new(src_path);
     let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "prog".to_string());
     stem
+}
+fn default_out_exe(src_path: &str) -> String {
+    format!("{}.exe", default_out(src_path))
 }

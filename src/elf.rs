@@ -33,6 +33,9 @@ pub struct ObjectFile {
     pub bss_size: u64,
     /// Entry symbol name (in `syms`).
     pub entry: String,
+    /// Code symbol of the user entry function (`__fn_<idx>`), for
+    /// non-ELF writers (PE entry stub) that call it directly.
+    pub entry_fn: String,
 }
 
 fn align_up(x: u64, a: u64) -> u64 {

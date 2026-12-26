@@ -109,6 +109,18 @@ impl Enc {
         self.e1(0xE8);
         self.fixup_here(sym);
     }
+    /// `call qword [rip+sym]` (FF 15 disp32) — used for PE IAT imports.
+    fn call_mem(&mut self, sym: &str) {
+        self.e1(0xFF);
+        self.e1(0x15);
+        self.fixup_here(sym);
+    }
+    /// `jmp qword [rip+sym]` (FF 25 disp32) — used for PE IAT imports.
+    fn jmp_mem(&mut self, sym: &str) {
+        self.e1(0xFF);
+        self.e1(0x25);
+        self.fixup_here(sym);
+    }
     /// Encode ModRM(+SIB+disp) for `reg` (3-bit field) and memory operand.
     /// Caller must have emitted REX already (with matching R/X/B bits).
     fn modrm(&mut self, reg: u8, mem: &Mem) {
@@ -603,15 +615,21 @@ fn bitld_dyn(e: &mut Enc, base: u8, pos: u8, bits: u32, signed: bool, dst: u8) {
     shift_cl(e, SHL, RAX);
     alu_rr(e, 0x09, RDX, RAX);
     e.mark(&done);
-    pop_r(e, RCX);
-    pop_r(e, RAX);
+    // Result is in RDX; stack (top→) saved RDX, RCX, RAX. Move the result
+    // to a scratch register first (dst may alias RDX), then pop in reverse.
+    let tmp = if dst == R10 { R11 } else { R10 };
     if dst != RDX {
         mov_rr(e, dst, RDX);
         pop_r(e, RDX);
+        pop_r(e, RCX);
+        pop_r(e, RAX);
     } else {
-        add_rsp(e, 8);
+        mov_rr(e, R11, RDX);
+        pop_r(e, RDX);
+        pop_r(e, RCX);
+        pop_r(e, RAX);
+        mov_rr(e, dst, R11);
     }
-    let tmp = if dst == R10 { R11 } else { R10 };
     clean_bits(e, dst, bits, signed, tmp);
 }
 
@@ -719,33 +737,63 @@ fn param_class(ctx: &Ctx, p: &ParamInfo) -> bool {
 }
 
 /// Build the full argument-location sequence: optional sret first, then
-/// parameters in order. Stack entries are numbered in passage order.
-fn build_arg_locs(ctx: &Ctx, params: &[ParamInfo], sret: bool) -> Vec<ArgLoc> {
+/// parameters in order. Stack entries are numbered in passage order
+/// (index among stack-passed arguments only; the caller/callee both
+/// derive the same numbering, with the Win64 32-byte shadow space added
+/// by the call-site/prologue offset logic, not here).
+fn build_arg_locs(ctx: &Ctx, params: &[ParamInfo], sret: bool, abi: Abi) -> Vec<ArgLoc> {
     let mut out = Vec::new();
     let (mut gi, mut xi, mut si) = (0usize, 0usize, 0u32);
-    let push_int = |out: &mut Vec<ArgLoc>, gi: &mut usize, si: &mut u32| {
-        if *gi < 6 {
-            out.push(ArgLoc::Gpr(GPR_ARGS[*gi]));
-        } else {
-            out.push(ArgLoc::Stack(*si));
-            *si += 1;
-        }
-        *gi += 1;
-    };
-    if sret {
-        push_int(&mut out, &mut gi, &mut si);
-    }
-    for p in params {
-        if param_class(ctx, p) {
-            if xi < 8 {
-                out.push(ArgLoc::Xmm(xi as u8));
-            } else {
-                out.push(ArgLoc::Stack(si));
-                si += 1;
+    match abi {
+        Abi::SysV => {
+            let push_int = |out: &mut Vec<ArgLoc>, gi: &mut usize, si: &mut u32| {
+                if *gi < GPR_ARGS.len() {
+                    out.push(ArgLoc::Gpr(GPR_ARGS[*gi]));
+                } else {
+                    out.push(ArgLoc::Stack(*si));
+                    *si += 1;
+                }
+                *gi += 1;
+            };
+            if sret {
+                push_int(&mut out, &mut gi, &mut si);
             }
-            xi += 1;
-        } else {
-            push_int(&mut out, &mut gi, &mut si);
+            for p in params {
+                if param_class(ctx, p) {
+                    if xi < 8 {
+                        out.push(ArgLoc::Xmm(xi as u8));
+                    } else {
+                        out.push(ArgLoc::Stack(si));
+                        si += 1;
+                    }
+                    xi += 1;
+                } else {
+                    push_int(&mut out, &mut gi, &mut si);
+                }
+            }
+        }
+        Abi::Win64 => {
+            // Single positional counter: position i (sret counts as
+            // position 0) uses rcx/rdx/r8/r9 (int) or xmm0-3 (float) for
+            // i < 4, else the stack.
+            let win_int: [u8; 4] = [RCX, RDX, R8, R9];
+            let mut pos = 0usize;
+            let push = |out: &mut Vec<ArgLoc>, is_xmm: bool, pos: &mut usize, si: &mut u32| {
+                if *pos < 4 {
+                    out.push(if is_xmm { ArgLoc::Xmm(*pos as u8) } else { ArgLoc::Gpr(win_int[*pos]) });
+                } else {
+                    out.push(ArgLoc::Stack(*si));
+                    *si += 1;
+                }
+                *pos += 1;
+            };
+            if sret {
+                push(&mut out, false, &mut pos, &mut si);
+            }
+            for p in params {
+                let is_xmm = param_class(ctx, p);
+                push(&mut out, is_xmm, &mut pos, &mut si);
+            }
         }
     }
     out
@@ -820,6 +868,7 @@ struct FnGen<'a> {
     sub_amt: i32,     // F: the `sub rsp` amount after pushes
     save_i_disp: i32, // rbp-relative base of 6 int arg-save slots
     save_x_disp: i32, // rbp-relative base of 8 xmm arg-save slots
+    xsave_disp: i32,  // Win64 only: base of xmm6-15 save area (160 bytes)
     sret_disp: i32,
     callee_saved: Vec<u8>,
     uses_alloc: bool,
@@ -1341,7 +1390,7 @@ impl<'a> FnGen<'a> {
                 mem[v] = true;
             }
         }
-        let arg_locs = build_arg_locs(self.ctx, &self.entry.params, self.sret);
+        let arg_locs = build_arg_locs(self.ctx, &self.entry.params, self.sret, self.set.abi);
         let off = if self.sret { 1 } else { 0 };
         let mut hints = Vec::new();
         for i in 0..self.nparams {
@@ -1358,9 +1407,12 @@ impl<'a> FnGen<'a> {
     fn call_out_bytes(&self, target: u32) -> i32 {
         let e2 = &self.module.entries[target as usize];
         let sret2 = ret_is_agg(self.ctx, e2.ret);
-        let locs2 = build_arg_locs(self.ctx, &e2.params, sret2);
+        let locs2 = build_arg_locs(self.ctx, &e2.params, sret2, self.set.abi);
         let stack_args = locs2.iter().filter(|l| matches!(l, ArgLoc::Stack(_))).count() as i32;
-        stack_args * 8 + (locs2.len() as i32 + 1) * 8
+        // Win64 reserves a 32-byte shadow space below the stack args;
+        // temp slots for argument materialisation live above both.
+        let shadow = if self.set.abi == Abi::Win64 { 32 } else { 0 };
+        shadow + stack_args * 8 + (locs2.len() as i32 + 1) * 8
     }
 
     fn gen(&mut self) {
@@ -1399,7 +1451,13 @@ impl<'a> FnGen<'a> {
         let homes_total = acc;
         self.save_i_disp = -(homes_total + 8);
         self.save_x_disp = -(homes_total + 48 + 8);
-        let area_end = homes_total + 112;
+        // Win64: xmm6-15 are callee-saved. Reserve a 160-byte save area
+        // below the argument save slots; the prologue stores xmm6-15
+        // there on entry and the epilogue restores them before returning.
+        // SysV saves nothing (all xmm caller-saved).
+        let xsave_bytes = if self.set.abi == Abi::Win64 { 160 } else { 0 };
+        self.xsave_disp = self.save_x_disp - 56;
+        let area_end = homes_total + 112 + xsave_bytes;
         let sret_size = if self.sret {
             align_up(type_size(self.ctx, self.entry.ret) as i32, 8)
         } else {
@@ -1453,6 +1511,13 @@ impl<'a> FnGen<'a> {
             }
         }
         self.enc.mark(&format!("__fn{}_end", self.fidx));
+        if self.set.abi == Abi::Win64 {
+            // Restore callee-saved xmm6-15 saved by the prologue.
+            for r in 6..16u8 {
+                let d = self.xsave_disp - 16 * (r as i32 - 6);
+                sse_op(self.enc, 0, 0x10, r, &Mem::Off(RBP, d), false);
+            }
+        }
         add_rsp(self.enc, self.sub_amt);
         for r in self.callee_saved.iter().rev() {
             pop_r(self.enc, *r);
@@ -1469,7 +1534,15 @@ impl<'a> FnGen<'a> {
             push_r(self.enc, r);
         }
         sub_rsp(self.enc, self.sub_amt);
-        let arg_locs = build_arg_locs(self.ctx, &self.entry.params, self.sret);
+        if self.set.abi == Abi::Win64 {
+            // Save callee-saved xmm6-15 before anything touches the
+            // xmm14/15 scratch registers or argument registers.
+            for r in 6..16u8 {
+                let d = self.xsave_disp - 16 * (r as i32 - 6);
+                sse_op(self.enc, 0, 0x11, r, &Mem::Off(RBP, d), false);
+            }
+        }
+        let arg_locs = build_arg_locs(self.ctx, &self.entry.params, self.sret, self.set.abi);
         // Save incoming argument registers.
         let mut seen_g: Vec<u8> = Vec::new();
         let mut seen_x: Vec<u8> = Vec::new();
@@ -1478,7 +1551,7 @@ impl<'a> FnGen<'a> {
                 ArgLoc::Gpr(r) => {
                     if !seen_g.contains(&r) {
                         seen_g.push(r);
-                        let gi = GPR_ARGS.iter().position(|x| *x == r).unwrap() as i32;
+                        let gi = self.set.int_params.iter().position(|x| *x == r).unwrap() as i32;
                         mov_m_r(self.enc, &Mem::Off(RBP, self.save_i_disp - 8 * gi), r);
                     }
                 }
@@ -1518,11 +1591,12 @@ impl<'a> FnGen<'a> {
             } else {
                 match loc {
                     ArgLoc::Gpr(r) => {
-                        let gi = GPR_ARGS.iter().position(|x| *x == r).unwrap() as i32;
+                        let gi = self.set.int_params.iter().position(|x| *x == r).unwrap() as i32;
                         mov_r_m(self.enc, S1, &Mem::Off(RBP, self.save_i_disp - 8 * gi));
                     }
                     ArgLoc::Stack(si) => {
-                        mov_r_m(self.enc, S1, &Mem::Off(RBP, 16 + 8 * si as i32));
+                        let stack_base = if self.set.abi == Abi::Win64 { 48 } else { 16 };
+                        mov_r_m(self.enc, S1, &Mem::Off(RBP, stack_base + 8 * si as i32));
                     }
                     ArgLoc::Xmm(_) => unreachable!(),
                 }
@@ -2856,7 +2930,7 @@ impl<'a> FnGen<'a> {
             _ => (0, Vec::new(), 0),
         };
         self.alloc_total_words(ty, ncols, &cols, esize_words);
-        mov_rr(self.enc, RDI, S1);
+        mov_rr(self.enc, if self.set.abi == Abi::Win64 { RCX } else { RDI }, S1);
         self.enc.call("__larp_alloc");
         match &self.ctx.types[ty.0 as usize] {
             TypeInfo::Soa { .. } => {
@@ -2923,7 +2997,7 @@ impl<'a> FnGen<'a> {
         // layout: [rsp+8]=len, [rsp+0]=ptr — store ptr at 0, len at 8:
         self.load_gpr(self.val_var(len), S1);
         mov_m_r(self.enc, &Mem::Off(RSP, 8), S1);
-        mov_r_imm32s(self.enc, RDI, 2);
+        mov_r_imm32s(self.enc, if self.set.abi == Abi::Win64 { RCX } else { RDI }, 2);
         self.enc.call("__larp_alloc");
         mov_r_m(self.enc, RCX, &Mem::Off(RSP, 0));
         mov_m_r(self.enc, &Mem::Off(RAX, 0), RCX);
@@ -2936,10 +3010,13 @@ impl<'a> FnGen<'a> {
     fn gen_call(&mut self, target: u32, args: &[ValId], res: Option<ValId>) {
         let tinfo = &self.module.entries[target as usize];
         let sret2 = ret_is_agg(self.ctx, tinfo.ret);
-        let locs2 = build_arg_locs(self.ctx, &tinfo.params, sret2);
+        let locs2 = build_arg_locs(self.ctx, &tinfo.params, sret2, self.set.abi);
         let off = if sret2 { 1 } else { 0 };
         let stack_args = locs2.iter().filter(|l| matches!(l, ArgLoc::Stack(_))).count();
-        let temps_base = (stack_args * 8) as i32;
+        // Win64: [rsp+0..32) is shadow space; stack args start at +32 and
+        // materialisation temps above them. SysV: stack args at +0.
+        let shadow: i32 = if self.set.abi == Abi::Win64 { 32 } else { 0 };
+        let temps_base = shadow + (stack_args * 8) as i32;
         // Phase 1: materialise each argument into its temp slot.
         for (j, _loc) in locs2.iter().enumerate() {
             if j == 0 && sret2 {
@@ -2983,7 +3060,7 @@ impl<'a> FnGen<'a> {
                 }
                 ArgLoc::Stack(si) => {
                     mov_r_m(self.enc, S1, &temp);
-                    mov_m_r(self.enc, &Mem::Off(RSP, 8 * si as i32), S1);
+                    mov_m_r(self.enc, &Mem::Off(RSP, shadow + 8 * si as i32), S1);
                 }
             }
         }
@@ -3604,7 +3681,7 @@ fn reachable_fns(ctx: &Ctx, module: &Module, entry: &str) -> LResult<(Vec<usize>
     let entry_idx = entry_idx.ok_or_else(|| {
         Err::new("E900", crate::NO_SPAN, "entry", format!("no entry function {}", entry))
     })?;
-    if module.entries[entry_idx].lib.is_some() {
+    if module.entries[entry_idx].lib.is_some() || module.entries[entry_idx].ir.is_none() {
         return Err(Err::new("E901", module.entries[entry_idx].span, "ext", "entry is external"));
     }
     let mut live = vec![false; module.entries.len()];
@@ -3619,7 +3696,7 @@ fn reachable_fns(ctx: &Ctx, module: &Module, entry: &str) -> LResult<(Vec<usize>
         }
         live[i] = true;
         let e = &module.entries[i];
-        if e.lib.is_some() {
+        if e.lib.is_some() || e.ir.is_none() {
             return Err(Err::new(
                 "E902",
                 e.span,
@@ -3646,7 +3723,7 @@ fn reachable_fns(ctx: &Ctx, module: &Module, entry: &str) -> LResult<(Vec<usize>
 /// Compile a checked module to a native object (code + fixups + rodata).
 pub fn compile_native(ctx: &Ctx, module: &Module, freestanding: bool) -> LResult<ObjectFile> {
     let entry_name = if freestanding { "kernel".to_string() } else { "main".to_string() };
-    let (obj, _stats) = compile_native_entry(ctx, module, &entry_name, freestanding, true)?;
+    let (obj, _stats) = compile_native_entry(ctx, module, &entry_name, freestanding, true, Abi::SysV)?;
     Ok(obj)
 }
 
@@ -3656,6 +3733,7 @@ pub fn compile_native_entry(
     entry_name: &str,
     freestanding: bool,
     allow_simd: bool,
+    abi: Abi,
 ) -> LResult<(ObjectFile, CompileStats)> {
     let _ = freestanding;
     let (live, bss_size) = reachable_fns(ctx, module, entry_name)?;
@@ -3669,7 +3747,10 @@ pub fn compile_native_entry(
         let ir = e.ir.as_ref().unwrap();
         let start = enc.buf.len();
         enc.mark(&format!("__fn_{}", i));
-        let set = RegSet::sysv_amd64();
+        let set = match abi {
+            Abi::SysV => RegSet::sysv_amd64(),
+            Abi::Win64 => RegSet::win64_amd64(),
+        };
         let (spills, simd_loops, frame_bytes, g_uses_alloc) = {
             let mut g = FnGen {
                 ctx,
@@ -3687,6 +3768,7 @@ pub fn compile_native_entry(
                 total_below: 0,
                 sub_amt: 0,
                 save_i_disp: 0,
+                xsave_disp: 0,
                 save_x_disp: 0,
                 sret_disp: 0,
                 callee_saved: Vec::new(),
@@ -3720,42 +3802,70 @@ pub fn compile_native_entry(
         };
         let _ = &live_set;
     }
-    // _start: zero rbp, run checks, call entry, exit_group(result).
-    enc.mark("_start");
-    mov_r_imm32z(&mut enc, RBP, 0);
-    for c in &module.checks {
-        enc.call(&format!("__fn_{}", c));
-        test_rr(&mut enc, RAX, RAX);
-        enc.jcc(CC_NE, &format!("__chk_ok_{}", c));
+    // Entry sequence + trap stubs. SysV/ELF: `_start` zeroes rbp, runs
+    // top-level checks, calls the entry, and exits via exit_group; traps
+    // jump there with the trap code in rdi. Win64/PE: no `_start` here
+    // (pe.rs emits the entry stub calling main then ExitProcess); traps
+    // tail-jump to ExitProcess(code) through the IAT with code in rcx.
+    if abi == Abi::SysV {
+        enc.mark("_start");
+        mov_r_imm32z(&mut enc, RBP, 0);
+        for c in &module.checks {
+            enc.call(&format!("__fn_{}", c));
+            test_rr(&mut enc, RAX, RAX);
+            enc.jcc(CC_NE, &format!("__chk_ok_{}", c));
+            mov_r_imm32z(&mut enc, RDI, 104);
+            enc.jmp("__exit_group");
+            enc.mark(&format!("__chk_ok_{}", c));
+        }
+        enc.call(&format!("__fn_{}", entry_idx));
+        mov_rr(&mut enc, RDI, RAX);
+        enc.jmp("__exit_group");
+        enc.mark("__trap_overflow");
+        mov_r_imm32z(&mut enc, RDI, 101);
+        enc.jmp("__exit_group");
+        enc.mark("__trap_div0");
+        mov_r_imm32z(&mut enc, RDI, 102);
+        enc.jmp("__exit_group");
+        enc.mark("__trap_bounds");
+        mov_r_imm32z(&mut enc, RDI, 103);
+        enc.jmp("__exit_group");
+        enc.mark("__trap_check");
         mov_r_imm32z(&mut enc, RDI, 104);
         enc.jmp("__exit_group");
-        enc.mark(&format!("__chk_ok_{}", c));
+        enc.mark("__exit_group");
+        mov_r_imm32s(&mut enc, RAX, 231);
+        enc.e1(0x0F);
+        enc.e1(0x05);
+        let here = enc.fresh_label();
+        enc.mark(&here);
+        enc.jmp(&here);
+    } else {
+        // Win64 entry wrapper: pe.rs's stub calls __win_entry (via
+        // entry_fn); it runs the top-level checks exactly like the SysV
+        // _start (nonzero return = pass; zero = trap 104), then
+        // tail-jumps to the entry function. Entered with rsp%16==8;
+        // sub rsp,40 re-aligns to 0 and provides the 32-byte shadow
+        // space the inner calls require; restored before the tail jmp.
+        enc.mark("__win_entry");
+        sub_rsp(&mut enc, 40);
+        for c in &module.checks {
+            enc.call(&format!("__fn_{}", c));
+            test_rr(&mut enc, RAX, RAX);
+            enc.jcc(CC_NE, &format!("__win_chk_ok_{}", c));
+            enc.jmp("__trap_check");
+            enc.mark(&format!("__win_chk_ok_{}", c));
+        }
+        enc.e1(0x48); enc.e1(0x83); enc.e1(0xC4); enc.e1(40);
+        enc.jmp(&format!("__fn_{}", entry_idx));
+        for (label, code) in [("__trap_overflow", 101u32), ("__trap_div0", 102), ("__trap_bounds", 103), ("__trap_check", 104)] {
+            enc.mark(label);
+            mov_r_imm32z(&mut enc, RCX, code);
+            enc.jmp_mem("__imp_ExitProcess");
+        }
     }
-    enc.call(&format!("__fn_{}", entry_idx));
-    mov_rr(&mut enc, RDI, RAX);
-    enc.jmp("__exit_group");
-    // Trap stubs.
-    enc.mark("__trap_overflow");
-    mov_r_imm32z(&mut enc, RDI, 101);
-    enc.jmp("__exit_group");
-    enc.mark("__trap_div0");
-    mov_r_imm32z(&mut enc, RDI, 102);
-    enc.jmp("__exit_group");
-    enc.mark("__trap_bounds");
-    mov_r_imm32z(&mut enc, RDI, 103);
-    enc.jmp("__exit_group");
-    enc.mark("__trap_check");
-    mov_r_imm32z(&mut enc, RDI, 104);
-    enc.jmp("__exit_group");
-    enc.mark("__exit_group");
-    mov_r_imm32s(&mut enc, RAX, 231);
-    enc.e1(0x0F);
-    enc.e1(0x05);
-    let here = enc.fresh_label();
-    enc.mark(&here);
-    enc.jmp(&here);
     if uses_alloc {
-        emit_alloc_stub(&mut enc);
+        emit_alloc_stub(&mut enc, abi);
     }
     let (code, fixups, labels) = enc.finish();
     let mut syms: HashMap<String, SymVal> = HashMap::new();
@@ -3793,6 +3903,7 @@ pub fn compile_native_entry(
             rodata,
             bss_size: 0,
             entry: "_start".to_string(),
+            entry_fn: if abi == Abi::Win64 { "__win_entry".to_string() } else { format!("__fn_{}", entry_idx) },
         },
         stats,
     ))
@@ -3892,8 +4003,34 @@ fn live_name_index(ctx: &Ctx, module: &Module, name: &str) -> usize {
 /// Allocator: rdi = nwords -> rax = zeroed block of nwords*8 bytes,
 /// via a raw mmap syscall (no libc). Preserves r10/r11 by pushing them
 /// (mmap arg registers r10/r8/r9 are inputs here).
-fn emit_alloc_stub(enc: &mut Enc) {
+fn emit_alloc_stub(enc: &mut Enc, abi: Abi) {
     enc.mark("__larp_alloc");
+    if abi == Abi::Win64 {
+        // Windows: __larp_alloc(nwords in rcx) -> rax via
+        // VirtualAlloc(NULL, max(nwords*8, 8), MEM_COMMIT|MEM_RESERVE,
+        // PAGE_READWRITE) through the IAT. Preserves r10/r11 (S1/S2)
+        // like the SysV stub. Entry rsp%16==8; two pushes + sub 40 keeps
+        // the call 16-byte aligned with a 32-byte shadow space.
+        push_r(enc, R10);
+        push_r(enc, R11);
+        mov_rr(enc, RDX, RCX);
+        shift_imm(enc, SHL, RDX, 3);
+        alu_r_imm8(enc, 7, RDX, 0);
+        let done = enc.fresh_label();
+        enc.jcc(CC_NE, &done);
+        mov_r_imm32s(enc, RDX, 8);
+        enc.mark(&done);
+        mov_r_imm32z(enc, RCX, 0);
+        mov_r_imm32s(enc, R8, 0x3000);
+        mov_r_imm32s(enc, R9, 0x04);
+        sub_rsp(enc, 40);
+        enc.call_mem("__imp_VirtualAlloc");
+        add_rsp(enc, 40);
+        pop_r(enc, R11);
+        pop_r(enc, R10);
+        enc.e1(0xC3);
+        return;
+    }
     push_r(enc, R10);
     push_r(enc, R11);
     // rsi = max(nwords*8, 8)

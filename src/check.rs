@@ -1092,9 +1092,14 @@ pub fn compile(ctx: &mut Ctx, forms: &[SexpId], fuel: &mut Fuel) -> LResult<Modu
             module.entries.push(fi);
         }
     }
+    // Signature table + name index built ONCE for all fn lowerings
+    // (previously rebuilt per function: O(F^2) allocations on big modules).
+    let sigs: Vec<Sig> = module.entries.iter().map(|e| Sig { name: e.name, params: e.params.clone(), ret: e.ret }).collect();
+    let fn_index: std::collections::HashMap<u32, usize> =
+        sigs.iter().enumerate().map(|(i, sg)| (sg.name.0, i)).collect();
     for idx in 0..module.entries.len() {
         if !module.entries[idx].body.is_empty() {
-            let ir = FnCheck::lower(ctx, &module, idx)?;
+            let ir = FnCheck::lower(ctx, &module, idx, &sigs, &fn_index)?;
             module.entries[idx].ir = Some(ir);
         }
     }
@@ -1118,7 +1123,7 @@ pub fn compile(ctx: &mut Ctx, forms: &[SexpId], fuel: &mut Fuel) -> LResult<Modu
                 body: vec![es[1]],
             });
             let idx = module.entries.len() - 1;
-            let ir = FnCheck::lower(ctx, &module, idx)?;
+            let ir = FnCheck::lower(ctx, &module, idx, &sigs, &fn_index)?;
             module.entries[idx].ir = Some(ir);
             module.checks.push(idx as u32);
         }
@@ -1184,8 +1189,9 @@ fn slice_ty(ctx: &mut Ctx, elem: TypeId) -> TypeId {
 
 struct FnCheck<'a> {
     ctx: &'a mut Ctx,
-    sigs: Vec<Sig>,
-    consts: Vec<ConstInfo>,
+    sigs: &'a [Sig],
+    fn_index: &'a std::collections::HashMap<u32, usize>,
+    consts: &'a [ConstInfo],
     ret_ty: TypeId,
     ir: IrFn,
     cur: usize,
@@ -1204,7 +1210,7 @@ struct FnCheck<'a> {
 }
 
 impl<'a> FnCheck<'a> {
-    fn lower(ctx: &'a mut Ctx, module: &Module, idx: usize) -> LResult<IrFn> {
+    fn lower(ctx: &'a mut Ctx, module: &Module, idx: usize, sigs: &'a [Sig], fn_index: &'a std::collections::HashMap<u32, usize>) -> LResult<IrFn> {
         let entry = &module.entries[idx];
         let fname = ctx.sym_name(entry.name).to_string();
         let params = entry.params.clone();
@@ -1212,10 +1218,9 @@ impl<'a> FnCheck<'a> {
         let ret = entry.ret;
         let span = entry.span;
         let has_sys = params.iter().any(|p| p.mode == Mode::Mut && ctx.sym_name(p.name) == "sys");
-        let sigs: Vec<Sig> = module.entries.iter().map(|e| Sig { name: e.name, params: e.params.clone(), ret: e.ret }).collect();
-        let consts = module.consts.clone();
+        let consts: &[ConstInfo] = &module.consts;
         let mut ck = FnCheck {
-            ctx, sigs, consts, ret_ty: ret, ir: IrFn::new(fname), cur: 0, terminated: false,
+            ctx, sigs, fn_index, consts, ret_ty: ret, ir: IrFn::new(fname), cur: 0, terminated: false,
             locals: Vec::new(), scopes: Vec::new(), lin: Vec::new(), defers: Vec::new(),
             narrow: Vec::new(), nonzero: Vec::new(), loops: Vec::new(), has_sys, depth: 0, tmpn: 0, fn_span: span,
         };
@@ -1865,7 +1870,7 @@ impl<'a> FnCheck<'a> {
         }
         let mut cands: Vec<String> = Vec::new();
         if let Some(e) = expected {
-            for s in &self.sigs {
+            for s in self.sigs {
                 if ty_eq(self.ctx, s.ret, e, 0) {
                     cands.push(self.ctx.sym_name(s.name).to_string());
                 }
@@ -2113,7 +2118,7 @@ impl<'a> FnCheck<'a> {
                     if hn == "<" || hn == ">" || hn == "<=" || hn == ">=" || hn == "=" || hn == "!=" {
                         return self.cmp_expr(&es, &hn, span);
                     }
-                    if let Some(si) = self.sigs.iter().position(|s| s.name == hs) {
+                    if let Some(si) = self.fn_index.get(&hs.0).copied() {
                         return self.call_expr(&es, si, span);
                     }
                     if let Some(sty) = find_struct(self.ctx, hs) {
@@ -3115,6 +3120,55 @@ impl<'a> FnCheck<'a> {
         if args.len() != sig.params.len() {
             return Err(err("E012", span, "arity", format!("{} expects {} argument(s), got {}", self.ctx.sym_name(sig.name), sig.params.len(), args.len())));
         }
+        // Symbolic-length substitution: a callee param `(soa n part)` must
+        // unify with a caller argument `(soa m part)` for any caller length
+        // symbol `m` (the scalar `n` argument itself is trusted, exactly as
+        // on the Mut path below which performs no unify at all). Collect
+        // `n -> m` from var-like arguments first (pure type lookup, no
+        // expression checking, hence no linearity side effects), then apply
+        // it to expected types during the main pass.
+        let mut len_subst: Vec<(SymId, LenForm)> = Vec::new();
+        for (param, aform) in sig.params.iter().zip(args.iter()) {
+            let plen = match &self.ctx.types[param.ty.0 as usize] {
+                TypeInfo::Soa { len, .. } | TypeInfo::Aos { len, .. } => len.clone(),
+                _ => continue,
+            };
+            if let LenForm::Sym(sp) = plen {
+                if let Some(rs) = self.root_sym(*aform) {
+                    if let Some(loc) = self.locals.iter().rev().find(|l| l.name == rs) {
+                        if let TypeInfo::Soa { len: alen, .. } | TypeInfo::Aos { len: alen, .. } =
+                            &self.ctx.types[loc.ty.0 as usize]
+                        {
+                            len_subst.push((sp, alen.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        let subst_ty = |this: &mut FnCheck, ty: TypeId| -> TypeId {
+            if len_subst.is_empty() {
+                return ty;
+            }
+            match this.ctx.types[ty.0 as usize].clone() {
+                TypeInfo::Soa { len: LenForm::Sym(s), elem, tight } => {
+                    if let Some((_, nl)) = len_subst.iter().find(|(k, _)| *k == s) {
+                        this.ctx.types.push(TypeInfo::Soa { len: nl.clone(), elem, tight });
+                        TypeId(this.ctx.types.len() as u32 - 1)
+                    } else {
+                        ty
+                    }
+                }
+                TypeInfo::Aos { len: LenForm::Sym(s), elem, tight } => {
+                    if let Some((_, nl)) = len_subst.iter().find(|(k, _)| *k == s) {
+                        this.ctx.types.push(TypeInfo::Aos { len: nl.clone(), elem, tight });
+                        TypeId(this.ctx.types.len() as u32 - 1)
+                    } else {
+                        ty
+                    }
+                }
+                _ => ty,
+            }
+        };
         let mut vals: Vec<SVal> = Vec::new();
         let mut eff: Vec<(bool, Option<SymId>)> = Vec::new();
         for (param, aform) in sig.params.iter().zip(args.iter()) {
@@ -3136,16 +3190,17 @@ impl<'a> FnCheck<'a> {
                 self.place_addr_check(&place, span)?;
                 self.addr_of_place(&place, span)?
             } else {
+                let exp_ty = subst_ty(self, param.ty);
                 if is_mut_form {
                     if let SexpKind::Mut(inner) = self.ctx.kind(aform).clone() {
-                        let (v0, t0) = self.expr(inner, Some(param.ty))?;
-                        self.unify(param.ty, v0, t0, aform)?
+                        let (v0, t0) = self.expr(inner, Some(exp_ty))?;
+                        self.unify(exp_ty, v0, t0, aform)?
                     } else {
                         unreachable!()
                     }
                 } else {
-                    let (v0, t0) = self.expr(aform, Some(param.ty))?;
-                    self.unify(param.ty, v0, t0, aform)?
+                    let (v0, t0) = self.expr(aform, Some(exp_ty))?;
+                    self.unify(exp_ty, v0, t0, aform)?
                 }
             };
             vals.push(v);
