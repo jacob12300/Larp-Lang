@@ -67,7 +67,7 @@ pub fn new_env(ctx: &mut Ctx, parent: EnvId) -> EnvId {
 pub fn std_env(ctx: &mut Ctx) -> EnvId {
     let e = new_env(ctx, NO_ENV);
     for name in ["+", "-", "*", "/", "<", ">", "=", "cons", "car", "cdr", "list", "append",
-                 "empty?", "symbol?", "list?", "eq?", "cell", "read", "swap", "error"] {
+                 "empty?", "symbol?", "list?", "eq?", "cell", "read", "swap", "error", "fields", "field-info"] {
         let s = ctx.intern(name);
         let v = ctx.alloc_val(Val::Builtin(s));
         bind(ctx, e, s, v);
@@ -893,6 +893,38 @@ fn prim(ctx: &mut Ctx, name: &str, args: Vec<ValId>, span: SpanId, _handler: Opt
             };
             Err(Err::new("E109", span, "user-error", msg))
         }
+        "fields" | "field-info" => {
+            // (fields T) -> (field-name ...); (field-info T) -> ((name ty byteoff bitoff bits) ...)
+            // Reads the Stage-1 type arena registered by check::compile pre-scan.
+            if args.len() != 1 { return Err(arity(span, "fields needs 1 arg")); }
+            let tid = match as_syntax(ctx, args[0], span)? {
+                id => match ctx.kind(id) {
+                    SexpKind::Sym(s) => *s,
+                    _ => return Err(type_err(span, "fields needs a type name")),
+                },
+            };
+            let tname = ctx.sym_name(tid).to_string();
+            let rows = crate::check::refl_fields(ctx, tid)
+                .ok_or_else(|| Err::new("E010", span, "undefined", format!("unknown type {}", tname)))?;
+            let mut outer: Vec<SexpId> = Vec::new();
+            for r in &rows {
+                if name == "fields" {
+                    outer.push(ctx.alloc_sexp(SexpKind::Sym(r.name), span));
+                } else {
+                    let ty = ctx.intern(&r.ty_name);
+                    let cells = vec![
+                        ctx.alloc_sexp(SexpKind::Sym(r.name), span),
+                        ctx.alloc_sexp(SexpKind::Sym(ty), span),
+                        ctx.alloc_sexp(SexpKind::Int(r.byte_off as i64), span),
+                        ctx.alloc_sexp(SexpKind::Int(r.bit_off as i64), span),
+                        ctx.alloc_sexp(SexpKind::Int(r.bits as i64), span),
+                    ];
+                    outer.push(ctx.alloc_sexp(SexpKind::List(cells), span));
+                }
+            }
+            let id = ctx.alloc_sexp(SexpKind::List(outer), span);
+            Ok(ctx.alloc_val(Val::Syntax(id)))
+        }
         _ => Err(Err::new("E102", span, "type", format!("unknown primitive {}", name))),
     }
 }
@@ -945,7 +977,19 @@ fn expand_all(ctx: &mut Ctx, exprs: &[SexpId], env: EnvId) -> LResult<Vec<SexpId
         if is_meta(ctx, *e) {
             register_macro(ctx, *e, env, ctx.span(*e))?;
         } else {
-            out.push(expand_rec(ctx, *e, env, 0)?);
+            // Bind top-level Stage-0 defs so later `#(...)` splices and macro
+            // bodies can use file-local helpers (e.g. build-sin-table).
+            if ctx.head_sym(*e).map_or(false, |s| ctx.sym_name(s) == "def") {
+                let es = ctx.elems(*e);
+                if es.len() == 3 {
+                    if let Some(nm) = ctx.sym_of(es[1]) {
+                        if let Ok(v) = ev(ctx, es[2], env, None) {
+                            bind(ctx, env, nm, v);
+                        }
+                    }
+                }
+            }
+            out.push(expand_rec(ctx, *e, env, 0, false)?);
         }
     }
     Ok(out)
@@ -955,7 +999,7 @@ fn rebuild(ctx: &mut Ctx, id: SexpId, kind: SexpKind) -> SexpId {
     ctx.alloc_sexp(kind, ctx.span(id))
 }
 
-fn expand_rec(ctx: &mut Ctx, id: SexpId, env: EnvId, depth: u32) -> LResult<SexpId> {
+fn expand_rec(ctx: &mut Ctx, id: SexpId, env: EnvId, depth: u32, s1: bool) -> LResult<SexpId> {
     let span = ctx.span(id);
     if depth > 64 {
         return Err(Err::new("E103", span, "macro-loop", "macro expansion too deep"));
@@ -969,17 +1013,31 @@ fn expand_rec(ctx: &mut Ctx, id: SexpId, env: EnvId, depth: u32) -> LResult<Sexp
                 Ok(rebuild(ctx, id, SexpKind::Quasi(nx)))
             }
         }
+        SexpKind::Splice1(es) => {
+            if s1 {
+                eval_splice(ctx, id, &es, env, depth)
+            } else {
+                Ok(id) // Stage-0 code keeps #(...) as data (M0 behavior)
+            }
+        }
         SexpKind::List(es) | SexpKind::Bracket(es) => {
             let bracket = matches!(ctx.kind(id), SexpKind::Bracket(_));
             if !es.is_empty() {
                 if let Some(hs) = ctx.sym_of(es[0]) {
                     let hn = ctx.sym_name(hs).to_string();
-                    // Stage-1 forms are preserved verbatim in M0.
-                    if hn == "type" || hn == "const" || hn == "ext" {
-                        return Ok(id);
-                    }
-                    if hn == "fn" && es.len() > 1 && ctx.sym_of(es[1]).is_some() {
-                        return Ok(id); // named Stage-1 fn
+                    let named_fn = hn == "fn" && es.len() > 1 && ctx.sym_of(es[1]).is_some();
+                    if hn == "type" || hn == "const" || hn == "ext" || named_fn {
+                        // Stage-1 declaration: never evaluated as Stage-0 code,
+                        // but macros expand and #(...) splices evaluate inside.
+                        let mut out = Vec::new();
+                        for e in &es {
+                            out.push(expand_rec(ctx, *e, env, depth, true)?);
+                        }
+                        if out == es {
+                            return Ok(id);
+                        }
+                        let kind = if bracket { SexpKind::Bracket(out) } else { SexpKind::List(out) };
+                        return Ok(rebuild(ctx, id, kind));
                     }
                     if hn == "meta" {
                         register_macro(ctx, id, env, span)?;
@@ -987,13 +1045,13 @@ fn expand_rec(ctx: &mut Ctx, id: SexpId, env: EnvId, depth: u32) -> LResult<Sexp
                     }
                     let mac = ctx.macros.iter().rev().find(|m| m.name == hs).cloned();
                     if let Some(mac) = mac {
-                        return expand_macro_call(ctx, &mac, id, &es[1..], env, depth);
+                        return expand_macro_call(ctx, &mac, id, &es[1..], env, depth, s1);
                     }
                 }
             }
             let mut out = Vec::new();
             for e in &es {
-                out.push(expand_rec(ctx, *e, env, depth)?);
+                out.push(expand_rec(ctx, *e, env, depth, s1)?);
             }
             if out == es {
                 Ok(id)
@@ -1003,7 +1061,7 @@ fn expand_rec(ctx: &mut Ctx, id: SexpId, env: EnvId, depth: u32) -> LResult<Sexp
             }
         }
         SexpKind::Mut(x) | SexpKind::Move(x) | SexpKind::Try(x) | SexpKind::Unq(x) => {
-            let nx = expand_rec(ctx, x, env, depth)?;
+            let nx = expand_rec(ctx, x, env, depth, s1)?;
             let kind = match ctx.kind(id).clone() {
                 SexpKind::Mut(_) => SexpKind::Mut(nx),
                 SexpKind::Move(_) => SexpKind::Move(nx),
@@ -1016,14 +1074,47 @@ fn expand_rec(ctx: &mut Ctx, id: SexpId, env: EnvId, depth: u32) -> LResult<Sexp
     }
 }
 
+/// Evaluate a `#(expr)` Stage-1 splice in the (explicit) Stage-0 env under
+/// fuel, converting the resulting value back to syntax with provenance
+/// chained to the splice span; expansion then continues in Stage-1 context.
+fn eval_splice(ctx: &mut Ctx, id: SexpId, es: &[SexpId], env: EnvId, depth: u32) -> LResult<SexpId> {
+    let span = ctx.span(id);
+    let sp = ctx.spans[span.0 as usize];
+    let pspan = ctx.mk_span(sp.file, sp.start, sp.end, span);
+    let call = ctx.alloc_sexp(SexpKind::List(es.to_vec()), pspan);
+    let v = ev(ctx, call, env, None)?;
+    let sid = splice_val(ctx, v, span)?;
+    expand_rec(ctx, sid, env, depth + 1, true)
+}
+
+fn splice_val(ctx: &mut Ctx, v: ValId, span: SpanId) -> LResult<SexpId> {
+    match ctx.vals[v.0 as usize].clone() {
+        Val::Syntax(id) => Ok(id),
+        Val::Bool(b) => {
+            let s = ctx.intern(if b { "true" } else { "false" });
+            Ok(ctx.alloc_sexp(SexpKind::Sym(s), span))
+        }
+        Val::Nil => Ok(ctx.alloc_sexp(SexpKind::List(Vec::new()), span)),
+        Val::Cons(..) => {
+            let elems = list_elems_runtime(ctx, v, span)?;
+            let mut out = Vec::new();
+            for e in elems {
+                out.push(splice_val(ctx, e, span)?);
+            }
+            Ok(ctx.alloc_sexp(SexpKind::List(out), span))
+        }
+        _ => Err(Err::new("E104", span, "bad-form", "splice returned non-data value".to_string())),
+    }
+}
+
 fn expand_qq(ctx: &mut Ctx, id: SexpId, env: EnvId, depth: u32) -> LResult<SexpId> {
     match ctx.kind(id).clone() {
         SexpKind::Unq(x) => {
-            let nx = expand_rec(ctx, x, env, depth)?;
+            let nx = expand_rec(ctx, x, env, depth, false)?;
             Ok(rebuild(ctx, id, SexpKind::Unq(nx)))
         }
         SexpKind::Splice(x) => {
-            let nx = expand_rec(ctx, x, env, depth)?;
+            let nx = expand_rec(ctx, x, env, depth, false)?;
             Ok(rebuild(ctx, id, SexpKind::Splice(nx)))
         }
         SexpKind::Quasi(x) => {
@@ -1110,7 +1201,7 @@ fn bind_macro_params(ctx: &mut Ctx, params: SexpId, args: &[SexpId], env: EnvId,
     Ok(())
 }
 
-fn expand_macro_call(ctx: &mut Ctx, mac: &MacroDef, call: SexpId, args: &[SexpId], env: EnvId, depth: u32) -> LResult<SexpId> {
+fn expand_macro_call(ctx: &mut Ctx, mac: &MacroDef, call: SexpId, args: &[SexpId], env: EnvId, depth: u32, s1: bool) -> LResult<SexpId> {
     let call_span = ctx.span(call);
     let call_env = new_env(ctx, mac.env);
     if let Err(mut e) = bind_macro_params(ctx, mac.params, args, call_env, call_span) {
@@ -1140,7 +1231,7 @@ fn expand_macro_call(ctx: &mut Ctx, mac: &MacroDef, call: SexpId, args: &[SexpId
         Val::Syntax(id) => id,
         _ => ctx.alloc_sexp(SexpKind::Value(last), call_span),
     };
-    expand_rec(ctx, sid, env, depth + 1)
+    expand_rec(ctx, sid, env, depth + 1, s1)
 }
 
 /// Convenience: expand then evaluate a sequence, returning all values.

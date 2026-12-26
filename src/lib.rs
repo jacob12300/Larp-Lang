@@ -1,6 +1,9 @@
 //! LARP M0: `.lrp` reader + Stage-0 (W7-capability) evaluator + CLI.
 //! One flat-arena `Ctx`, `Copy` `u32` ids everywhere, zero dependencies.
+pub mod check;
+pub mod emit_c;
 pub mod eval;
+pub mod ir;
 pub mod sexpr;
 
 use eval::{Env, MacroDef, Val};
@@ -17,6 +20,8 @@ id!(SexpId);
 id!(SymId);
 id!(ValId);
 id!(EnvId);
+id!(TypeId);
+pub const NO_TYPE: TypeId = TypeId(u32::MAX);
 pub const NO_SPAN: SpanId = SpanId(u32::MAX);
 
 #[derive(Clone, Copy)]
@@ -100,6 +105,7 @@ pub struct Ctx {
     pub in_fuel: bool,
     /// (call-site span, macro-def span) while a macro body is being evaluated.
     pub cur_call: Option<(SpanId, SpanId)>,
+    pub types: Vec<check::TypeInfo>,
 }
 pub const NIL_VAL: ValId = ValId(0);
 
@@ -116,6 +122,7 @@ impl Ctx {
             macros: Vec::new(),
             fuel_cur: Fuel::default(),
             in_fuel: false,
+            types: vec![check::TypeInfo::Unit],
             cur_call: None,
         }
     }
