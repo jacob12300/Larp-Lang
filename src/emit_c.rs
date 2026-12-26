@@ -462,14 +462,16 @@ impl<'a> Emitter<'a> {
             let nm = self.slot_name(slot);
             match &self.ctx.types[slot.ty.0 as usize] {
                 TypeInfo::Fixed { len, elem } => {
-                    self.line(&format!("{} {}[{}];", self.cty(*elem), nm, len));
+                    self.line(&format!("{} {}[{}] = {{0}};", self.cty(*elem), nm, len));
                     self.line(&format!("(void){};", nm));
                 }
                 TypeInfo::Unit => {
                     self.line(&format!("uint8_t {} = 0;", nm));
+                    self.line(&format!("(void){};", nm));
                 }
                 _ => {
                     self.line(&format!("{} {} = {{0}};", self.cty(slot.ty), nm));
+                    self.line(&format!("(void){};", nm));
                 }
             }
         }
@@ -477,7 +479,11 @@ impl<'a> Emitter<'a> {
         // used in merges then never trip -Wmaybe-uninitialized, and block
         // emission order no longer matters for declarations.
         for (vi, ty) in ir.vals.iter().enumerate() {
-            if matches!(self.ctx.types[ty.0 as usize], TypeInfo::Fixed { .. }) {
+            if let TypeInfo::Fixed { len, elem } = self.ctx.types[ty.0 as usize].clone() {
+                self.line(&format!("{} t{}[{}] = {{0}};", self.cty(elem), vi, len));
+                if !self.used.get(vi).copied().unwrap_or(false) {
+                    self.line(&format!("(void)t{};", vi));
+                }
                 continue;
             }
             self.line(&format!("{} t{} = {{0}};", self.cty(*ty), vi));
@@ -757,7 +763,12 @@ impl<'a> Emitter<'a> {
             }
             Op::Copy(a) => {
                 if let Some(d) = res_decl(self, ir, ins) {
-                    self.line(&format!("{} = {};", d, tn(*a)));
+                    let aty = self.val_ty(ir, *a);
+                    if matches!(self.ctx.types[aty.0 as usize], TypeInfo::Fixed { .. }) {
+                        self.line(&format!("memcpy({}, {}, sizeof({}));", d, tn(*a), d));
+                    } else {
+                        self.line(&format!("{} = {};", d, tn(*a)));
+                    }
                 }
             }
             Op::Load(slot) => {
@@ -765,7 +776,7 @@ impl<'a> Emitter<'a> {
                 let nm = self.slot_name(si);
                 if let Some(d) = res_decl(self, ir, ins) {
                     if matches!(self.ctx.types[si.ty.0 as usize], TypeInfo::Fixed { .. }) {
-                        self.line(&format!("{} = {};", d, nm));
+                        self.line(&format!("memcpy({}, {}, sizeof({}));", d, nm, d));
                     } else if si.mode == Mode::Mut {
                         self.line(&format!("{} = (*{});", d, nm));
                     } else {
@@ -891,7 +902,7 @@ impl<'a> Emitter<'a> {
                     }
                 } else if let Some(r) = ins.res {
                     let dst = format!("t{}", r.0);
-                    let ptr = self.base_ptr_expr(bty, &tn(*base));
+                    let ptr = self.base_ptr_ir(ir, *base);
                     let rty = self.val_ty(ir, r);
                     if matches!(self.ctx.types[rty.0 as usize], TypeInfo::Scalar(_) | TypeInfo::Unit) {
                         self.line(&format!("{} = {}[t{}];", dst, ptr, idx.0));
@@ -929,7 +940,7 @@ impl<'a> Emitter<'a> {
                         _ => {}
                     }
                 } else {
-                    let ptr = self.base_ptr_expr(bty, &tn(*base));
+                    let ptr = self.base_ptr_ir(ir, *base);
                     self.line(&format!("{}[t{}] = {};", ptr, idx.0, tn(*val)));
                 }
             }
@@ -979,9 +990,10 @@ impl<'a> Emitter<'a> {
             }
             Op::Slice { base, len } => {
                 if let Some(d) = res_decl(self, ir, ins) {
-                    let bt = self.val_ty(ir, *base);
-                    let ptr = self.base_ptr_expr(bt, &tn(*base));
-                    self.line(&format!("{} = {{ {}, {} }};", d, ptr, tn(*len)));
+                    let _bt = self.val_ty(ir, *base);
+                    let ptr = self.base_ptr_ir(ir, *base);
+                    let sty = self.cty(self.val_ty(ir, ins.res.unwrap()));
+                    self.line(&format!("{} = ({} ){{ {}, {} }};", d, sty, ptr, tn(*len)));
                 }
             }
             Op::Alloc { ty, len } => {
@@ -1038,8 +1050,8 @@ impl<'a> Emitter<'a> {
                             }
                         }
                         AddrPlace::Index { base, idx } => {
-                            let bt = self.val_ty(ir, *base);
-                            let ptr = self.base_ptr_expr(bt, &tn(*base));
+                            let _bt = self.val_ty(ir, *base);
+                            let ptr = self.base_ptr_ir(ir, *base);
                             self.line(&format!("{} = (void*)&{}[{}];", d, ptr, tn(*idx)));
                         }
                         AddrPlace::Field { base, field } => {
@@ -1073,6 +1085,25 @@ impl<'a> Emitter<'a> {
             TypeInfo::Slice { .. } | TypeInfo::Aos { .. } => format!("{}.data", tname),
             _ => tname.to_string(),
         }
+    }
+    /// Base pointer for IndexLd/IndexSt/Slice: a Fixed value produced by
+    /// `Load(slot)` is an alias of the slot storage (mirrors the native
+    /// ptrval model); writing through the temp copy would lose updates.
+    fn base_ptr_ir(&self, ir: &IrFn, base: crate::ir::ValId) -> String {
+        let bty = self.val_ty(ir, base);
+        let tname = format!("t{}", base.0);
+        if matches!(self.ctx.types[bty.0 as usize], TypeInfo::Fixed { .. }) {
+            for b in &ir.blocks {
+                for ins in &b.ops {
+                    if ins.res == Some(base) {
+                        if let Op::Load(slot) = &ins.op {
+                            return self.slot_name(&ir.slots[*slot as usize]);
+                        }
+                    }
+                }
+            }
+        }
+        self.base_ptr_expr(bty, &tname)
     }
     fn col_st_lines(&mut self, base_t: &str, ci: usize, col: Col, idx_t: &str, val_expr: &str, bits: u32) {
         match col {

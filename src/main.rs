@@ -1,5 +1,5 @@
 use larp::{Ctx, Fuel};
-use larp::{check, emit_c, eval, sexpr};
+use larp::{check, elf, emit_c, eval, sexpr, x64};
 use std::process::exit;
 
 fn fail(msg: String) -> ! {
@@ -10,29 +10,81 @@ fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c == '|' || c == '\n' { ' ' } else { c }).collect()
 }
 fn usage() -> ! {
-    fail("ERR|E000|-:0:0|usage|usage larp parse fmt expand eval check emit-c run file".to_string());
+    fail("ERR|E000|-:0:0|usage|usage: larp parse|fmt|expand|eval|check|emit-c|build|run [flags] file".to_string());
+}
+
+struct Opts {
+    out: Option<String>,
+    freestanding: bool,
+    entry: Option<String>,
+    emit_c_flag: bool,
+    native: bool,
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() != 3 {
+    if args.len() < 3 {
         usage();
     }
-    let cmd = args[1].as_str();
-    if !matches!(cmd, "parse" | "fmt" | "expand" | "eval" | "check" | "emit-c" | "run") {
+    let cmd = args[1].clone();
+    if !matches!(cmd.as_str(), "parse" | "fmt" | "expand" | "eval" | "check" | "emit-c" | "build" | "run") {
         usage();
     }
-    let path = &args[2];
-    let src = match std::fs::read_to_string(path) {
+    let mut opts = Opts { out: None, freestanding: false, entry: None, emit_c_flag: false, native: false };
+    let mut path: Option<String> = None;
+    let mut i = 2;
+    while i < args.len() {
+        let a = &args[i];
+        match a.as_str() {
+            "-o" => {
+                i += 1;
+                if i >= args.len() {
+                    usage();
+                }
+                opts.out = Some(args[i].clone());
+            }
+            "--freestanding" => opts.freestanding = true,
+            "--entry" => {
+                i += 1;
+                if i >= args.len() {
+                    usage();
+                }
+                opts.entry = Some(args[i].clone());
+            }
+            "--emit=c" | "--emit" => {
+                if a == "--emit" {
+                    i += 1;
+                    if i >= args.len() || args[i] != "c" {
+                        usage();
+                    }
+                }
+                opts.emit_c_flag = true;
+            }
+            "--native" => opts.native = true,
+            _ if a.starts_with('-') => usage(),
+            _ => {
+                if path.is_some() {
+                    usage();
+                }
+                path = Some(a.clone());
+            }
+        }
+        i += 1;
+    }
+    let path = match path {
+        Some(p) => p,
+        None => usage(),
+    };
+    let src = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) => fail(format!("ERR|E000|{}:0:0|io|{}", path, sanitize(&e.to_string()))),
     };
     let mut ctx = Ctx::new();
-    let forms = match sexpr::parse_file(&mut ctx, path, &src) {
+    let forms = match sexpr::parse_file(&mut ctx, &path, &src) {
         Ok(f) => f,
         Err(e) => fail(e.line(&ctx)),
     };
-    match cmd {
+    match cmd.as_str() {
         "parse" => println!("ok {}", forms.len()),
         "fmt" => {
             for f in &forms {
@@ -59,23 +111,89 @@ fn main() {
                 }
             }
         }
-        "check" | "emit-c" | "run" => {
+        "check" => {
+            let mut fuel = Fuel::default();
+            match check::compile(&mut ctx, &forms, &mut fuel) {
+                Ok(m) => println!("ok {}", m.entries.len()),
+                Err(e) => fail(e.line(&ctx)),
+            }
+        }
+        "emit-c" => {
             let mut fuel = Fuel::default();
             let module = match check::compile(&mut ctx, &forms, &mut fuel) {
                 Ok(m) => m,
                 Err(e) => fail(e.line(&ctx)),
             };
-            if cmd == "check" {
-                println!("ok {}", module.entries.len());
+            print!("{}", emit_c::emit(&ctx, &module));
+        }
+        "build" => {
+            let mut fuel = Fuel::default();
+            let module = match check::compile(&mut ctx, &forms, &mut fuel) {
+                Ok(m) => m,
+                Err(e) => fail(e.line(&ctx)),
+            };
+            if opts.emit_c_flag {
+                print!("{}", emit_c::emit(&ctx, &module));
                 return;
+            }
+            let entry = opts.entry.clone().unwrap_or_else(|| {
+                if opts.freestanding {
+                    "kernel".to_string()
+                } else {
+                    "main".to_string()
+                }
+            });
+            let obj = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding) {
+                Ok(o) => o,
+                Err(e) => fail(e.line(&ctx)),
+            };
+            let bytes = elf::assemble(&obj, opts.freestanding);
+            let out_path = opts.out.clone().unwrap_or_else(|| default_out(&path));
+            if let Err(e) = std::fs::write(&out_path, &bytes) {
+                fail(format!("ERR|E000|{}:0:0|io|{}", path, sanitize(&e.to_string())));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        "run" => {
+            let mut fuel = Fuel::default();
+            let module = match check::compile(&mut ctx, &forms, &mut fuel) {
+                Ok(m) => m,
+                Err(e) => fail(e.line(&ctx)),
+            };
+            if opts.native {
+                let entry = opts.entry.clone().unwrap_or_else(|| "main".to_string());
+                let obj = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding) {
+                    Ok(o) => o,
+                    Err(e) => fail(e.line(&ctx)),
+                };
+                let bytes = elf::assemble(&obj, opts.freestanding);
+                let dir = std::env::temp_dir().join(format!("larp-run-{}", std::process::id()));
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    fail(format!("ERR|E000|{}:0:0|io|{}", path, sanitize(&e.to_string())));
+                }
+                let exe = dir.join("prog");
+                if let Err(e) = std::fs::write(&exe, &bytes) {
+                    fail(format!("ERR|E000|{}:0:0|io|{}", path, sanitize(&e.to_string())));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755));
+                }
+                match std::process::Command::new(&exe).status() {
+                    Ok(st) => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        exit(st.code().unwrap_or(1));
+                    }
+                    Err(e) => fail(format!("ERR|E000|{}:0:0|run|{}", path, sanitize(&e.to_string()))),
+                }
             }
             let c_src = emit_c::emit(&ctx, &module);
-            if cmd == "emit-c" {
-                print!("{}", c_src);
-                return;
-            }
-            // run: emit to a temp file, compile with cc, execute.
-            let dir = std::env::temp_dir().join(format!("larp-run-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("larp-run-c-{}", std::process::id()));
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 fail(format!("ERR|E000|{}:0:0|io|{}", path, sanitize(&e.to_string())));
             }
@@ -109,4 +227,10 @@ fn main() {
         }
         _ => unreachable!(),
     }
+}
+
+fn default_out(src_path: &str) -> String {
+    let p = std::path::Path::new(src_path);
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "prog".to_string());
+    stem
 }
