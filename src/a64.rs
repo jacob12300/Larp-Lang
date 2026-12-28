@@ -83,6 +83,9 @@ struct Enc {
     labels: HashMap<String, u64>,
     fixups: Vec<Fixup>,
     fresh: u32,
+    /// Jump-table entries: (entry offset, arm label, table label).
+    /// Patched at finish() to `arm - table` offsets.
+    jt: Vec<(u32, String, String)>,
 }
 
 impl Enc {
@@ -179,6 +182,13 @@ impl Enc {
                     self.buf[o..o + 4].copy_from_slice(&w.to_le_bytes());
                 }
                 _ => rest.push(fx),
+            }
+        }
+        for (off, arm, tbl) in &self.jt {
+            if let (Some(&a), Some(&t)) = (self.labels.get(arm), self.labels.get(tbl)) {
+                let v = (a as i64 - t as i64) as i32;
+                let o = *off as usize;
+                self.buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
         (self.buf, rest, self.labels)
@@ -432,6 +442,10 @@ fn st_q(e: &mut Enc, rt: u8, rn: u8, off: i32) {
 fn ld_x_reg(e: &mut Enc, rt: u8, rn: u8, rm: u8) {
     e.w(0xF860_7800 | ((rn as u32) << 5) | ((rm as u32) << 16) | (rt as u32));
 }
+/// `ldrsw rt, [rn, rm, lsl #2]`.
+fn ldsw_reg(e: &mut Enc, rt: u8, rn: u8, rm: u8) {
+    e.w(0xB8A0_6800 | ((rn as u32) << 5) | ((rm as u32) << 16) | (rt as u32));
+}
 /// Unscaled 8-byte load/store (any signed byte offset in [-256, 255]
 /// would fit ldur/stur; imm9 range is larger, checked by caller use).
 /// Pair forms. `off` is a byte offset, multiple of 8, in [-512, 504].
@@ -513,6 +527,10 @@ fn fadd_vec(e: &mut Enc, vd: u8, vn: u8, vm: u8, bits: u32) {
     e.w(base | ((vm as u32) << 16) | ((vn as u32) << 5) | (vd as u32));
 }
 /// Integer ADD (vector, 4S): vd = vn + vm lane-wise.
+/// AND (vector, 128-bit): vd.16b = vn.16b & vm.16b.
+fn and_vec(e: &mut Enc, vd: u8, vn: u8, vm: u8) {
+    e.w(0x4E20_1C00 | ((vm as u32) << 16) | ((vn as u32) << 5) | (vd as u32));
+}
 fn add_vec_s32(e: &mut Enc, vd: u8, vn: u8, vm: u8) {
     e.w(0x4EA0_8400 | ((vm as u32) << 16) | ((vn as u32) << 5) | (vd as u32));
 }
@@ -3445,7 +3463,7 @@ impl<'a> FnGenA<'a> {
         self.locs = out.locs;
         self.callee_saved = out.callee_saved.clone();
         let simd_plans = if self.allow_simd {
-            detect_simd(self.ctx, self.ir)
+            detect_simd(self.ctx, self.ir, false)
         } else {
             std::collections::HashMap::new()
         };
@@ -3546,6 +3564,37 @@ impl<'a> FnGenA<'a> {
                         self.load_gpr(self.val_var(*cond), S1);
                         self.enc.cbnz(S1, &lt);
                         self.enc.jmp(&lf);
+                    }
+                }
+                Some(Term::JumpTable { scrut, base, targets, default }) => {
+                    // Offset jump table after the indirect branch;
+                    // entries patched at finish() to arm-table.
+                    self.load_gpr(self.val_var(*scrut), S1);
+                    if *base != 0 {
+                        if (-3500..=3500).contains(base) {
+                            sub_imm(self.enc, S1, S1, *base);
+                        } else {
+                            mov_imm64(self.enc, S2, *base as u64);
+                            sub_rr(self.enc, S1, S1, S2);
+                        }
+                    }
+                    cmp_imm(self.enc, S1, targets.len() as i64);
+                    let ldef = format!("__fn{}_b{}", self.fidx, default);
+                    self.enc.bcond(CC_HS, &ldef);
+                    let tbl = self.enc.fresh_label();
+                    self.enc.adrp_load_add(S2, &tbl);
+                    ldsw_reg(self.enc, S1, S2, S1);
+                    add_rr(self.enc, S2, S2, S1);
+                    br(self.enc, S2);
+                    while self.enc.buf.len() % 4 != 0 {
+                        self.enc.w(0);
+                    }
+                    self.enc.mark(&tbl);
+                    for t in targets {
+                        let l = format!("__fn{}_b{}", self.fidx, t);
+                        let off = self.enc.here();
+                        self.enc.jt.push((off as u32, l, tbl.clone()));
+                        self.enc.w(0);
                     }
                 }
                 Some(Term::Ret(v)) => {
@@ -3810,6 +3859,29 @@ impl<'a> FnGenA<'a> {
                 ld_q(self.enc, tmp, SP, 0); // tmp = [0,1,2,3]
                 add_imm(self.enc, SP, SP, 16);
                 add_vec_s32(self.enc, dst, dst, tmp);
+                scvtf_vec_s32(self.enc, dst, dst);
+            }
+            VExpr::AndCast { slot, mask } => {
+                // dst = [(i+k) & mask for k=0..3] as f32 (shared
+                // planner: bits==32; entry guards bound <= i32::MAX
+                // so lanes stay non-negative like the scalar i64
+                // and/cast path).
+                debug_assert_eq!(plan.bits, 32);
+                self.load_gpr(self.slot_var(*slot), S1);
+                fmov_gpr_s(self.enc, dst, S1);
+                dup_vec(self.enc, dst, dst, 32); // [i,i,i,i]
+                mov_imm64(self.enc, S1, 0x0000_0001_0000_0000);
+                mov_imm64(self.enc, S2, 0x0000_0003_0000_0002);
+                sub_imm(self.enc, SP, SP, 16);
+                st_x(self.enc, S1, SP, 0);
+                st_x(self.enc, S2, SP, 8);
+                ld_q(self.enc, tmp, SP, 0); // tmp = [0,1,2,3]
+                add_imm(self.enc, SP, SP, 16);
+                add_vec_s32(self.enc, dst, dst, tmp); // [i..i+3]
+                mov_imm64(self.enc, S1, *mask as u64);
+                fmov_gpr_s(self.enc, tmp, S1);
+                dup_vec(self.enc, tmp, tmp, 32); // [mask x4]
+                and_vec(self.enc, dst, dst, tmp);
                 scvtf_vec_s32(self.enc, dst, dst);
             }
             VExpr::Alu { op, l, r } => {

@@ -128,6 +128,8 @@ pub fn optimize_fn(ctx: &Ctx, f: &mut IrFn) {
         copy_propagate(f);
         forward_stores(ctx, f);
         copy_propagate(f);
+        forward_slots(ctx, f, &dominfo);
+        copy_propagate(f);
         licm(ctx, f, &dominfo);
         dce(f);
         let now = fn_checksum(f);
@@ -136,6 +138,7 @@ pub fn optimize_fn(ctx: &Ctx, f: &mut IrFn) {
         }
         prev = now;
     }
+    jump_table_lower(ctx, f);
 }
 
 // ---------------------------------------------------------------------------
@@ -327,6 +330,7 @@ pub fn copy_propagate(f: &mut IrFn) {
         match &mut b.term {
             Some(Term::Ret(v)) => *v = resolve(&map, *v),
             Some(Term::Br { cond, .. }) => *cond = resolve(&map, *cond),
+            Some(Term::JumpTable { scrut, .. }) => *scrut = resolve(&map, *scrut),
             _ => {}
         }
     }
@@ -336,6 +340,11 @@ fn succs(f: &IrFn, b: usize) -> Vec<usize> {
     match &f.blocks[b].term {
         Some(Term::Jmp(x)) => vec![*x],
         Some(Term::Br { t, f: ff, .. }) => vec![*t, *ff],
+        Some(Term::JumpTable { targets, default, .. }) => {
+            let mut v = targets.clone();
+            v.push(*default);
+            v
+        }
         _ => Vec::new(),
     }
 }
@@ -851,6 +860,426 @@ fn forward_stores(ctx: &Ctx, f: &mut IrFn) {
     }
 }
 
+/// Jump-table lowering (M9): recognise a dense equality
+/// cmp-chain (>= 4 distinct integer tags on one SSA scrutinee,
+/// the shape `match`/`when` dispatch lowers to) whose arm
+/// regions only exit to the next test or the chain exit, and
+/// replace the chain head's branch with a `Term::JumpTable`.
+/// Arm exits that fell through to the next test are redirected
+/// to the exit block: with distinct tags and an immutable
+/// scrutinee, every remaining test would have failed anyway.
+/// Test-block prefix ops must be pure and non-trapping (they
+/// execute on paths the table may skip), and the chain Cmp ops
+/// are dropped when their only use was the branch. Any doubt
+/// aborts the lowering for that chain.
+fn jt_defop<'x>(f: &'x IrFn, def: &[Option<(usize, usize)>], v: ValId) -> Option<&'x Op> {
+    def.get(v.0 as usize)
+        .copied()
+        .flatten()
+        .map(|(b, i)| &f.blocks[b].ops[i].op)
+}
+
+fn jt_const_of(f: &IrFn, def: &[Option<(usize, usize)>], mut v: ValId) -> Option<i64> {
+    for _ in 0..8 {
+        match jt_defop(f, def, v) {
+            Some(Op::ConstI(k)) => return Some(*k),
+            Some(Op::Copy(a)) => v = *a,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Parse a test block: (scrutinee, tag const, arm block, next block).
+fn jt_parse_test(
+    f: &IrFn,
+    def: &[Option<(usize, usize)>],
+    b: usize,
+    head: bool,
+) -> Option<(ValId, i64, usize, usize)> {
+    let blk = &f.blocks[b];
+    let last = blk.ops.last()?;
+    let (ca, cb) = match &last.op {
+        Op::Cmp { op: CmpOp::Eq, a, b } => (*a, *b),
+        _ => return None,
+    };
+    let cond = last.res?;
+    let (t, fnext) = match &blk.term {
+        Some(Term::Br { cond: c, t, f }) if *c == cond => (*t, *f),
+        _ => return None,
+    };
+    // The chain head's prefix ops always execute (before the
+    // table jump), so they are unrestricted; later test blocks
+    // are skipped by the table and must stay pure/non-trapping.
+    for ins in &blk.ops[..blk.ops.len() - 1] {
+        if head {
+            break;
+        }
+        match &ins.op {
+            Op::ConstI(_)
+            | Op::ConstF(_)
+            | Op::ConstBool(_)
+            | Op::Copy(_)
+            | Op::Load(_)
+            | Op::Cast { .. }
+            | Op::Sel { .. } => {}
+            Op::Alu { op, .. } => match op {
+                AluOp::Add
+                | AluOp::Sub
+                | AluOp::Mul
+                | AluOp::AddW
+                | AluOp::SubW
+                | AluOp::MulW
+                | AluOp::AddS
+                | AluOp::SubS
+                | AluOp::MulS
+                | AluOp::And
+                | AluOp::Or
+                | AluOp::Xor => {}
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    if let Some(k) = jt_const_of(f, def, ca) {
+        Some((cb, k, t, fnext))
+    } else if let Some(k) = jt_const_of(f, def, cb) {
+        Some((ca, k, t, fnext))
+    } else {
+        None
+    }
+}
+
+/// Follow empty trampoline blocks (`Jmp` only) to their target.
+fn jt_resolve_jmp(f: &IrFn, mut b: usize) -> usize {
+    for _ in 0..64 {
+        let blk = &f.blocks[b];
+        if blk.ops.is_empty() {
+            if let Some(Term::Jmp(x)) = &blk.term {
+                b = *x;
+                continue;
+            }
+        }
+        break;
+    }
+    b
+}
+
+fn jump_table_lower(ctx: &Ctx, f: &mut IrFn) {
+    let n = f.blocks.len();
+    if n < 5 {
+        return;
+    }
+    let mut def: Vec<Option<(usize, usize)>> = vec![None; f.vals.len()];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, ins) in b.ops.iter().enumerate() {
+            if let Some(r) = ins.res {
+                if (r.0 as usize) < def.len() {
+                    def[r.0 as usize] = Some((bi, ii));
+                }
+            }
+        }
+    }
+    // Uses of each val (to know when a chain Cmp can be dropped).
+    let mut uses: FxHashMap<ValId, u32> = FxHashMap::default();
+    for b in &f.blocks {
+        for ins in &b.ops {
+            for o in ins.op.operands() {
+                *uses.entry(o).or_insert(0) += 1;
+            }
+        }
+        match &b.term {
+            Some(Term::Br { cond, .. }) => {
+                *uses.entry(*cond).or_insert(0) += 1;
+            }
+            Some(Term::Ret(v)) => {
+                *uses.entry(*v).or_insert(0) += 1;
+            }
+            Some(Term::JumpTable { scrut, .. }) => {
+                *uses.entry(*scrut).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+    // Phase A: find lowerings (immutable view only).
+    struct Lowering {
+        head: usize,
+        scrut: ValId,
+        base: i64,
+        targets: Vec<usize>,
+        default: usize,
+        tests: Vec<usize>,
+        regions: Vec<FxHashSet<usize>>,
+    }
+    let mut lowerings: Vec<Lowering> = Vec::new();
+    let mut claimed: FxHashSet<usize> = FxHashSet::default();
+    for head in 0..n {
+        if claimed.contains(&head) {
+            continue;
+        }
+        let Some((scrut, _, _, _)) = jt_parse_test(f, &def, head, true) else {
+            continue;
+        };
+        let sty = f.vals.get(scrut.0 as usize).copied().unwrap_or(TypeId(0));
+        let Some(si) = scalar_of(ctx, sty) else { continue };
+        if si.float || si.ptr {
+            continue;
+        }
+        let mut chain: Vec<(usize, i64, usize)> = Vec::new();
+        let mut cur = head;
+        let mut exit: Option<usize> = None;
+        let mut abort = false;
+        loop {
+            match jt_parse_test(f, &def, cur, cur == head) {
+                Some((s, k, arm, nxt)) => {
+                    if s != scrut || chain.iter().any(|(_, k2, _)| *k2 == k) {
+                        abort = true;
+                        break;
+                    }
+                    chain.push((cur, k, arm));
+                    let nxt = jt_resolve_jmp(f, nxt);
+                    match jt_parse_test(f, &def, nxt, false) {
+                        Some((s2, _, _, _)) if s2 == scrut => {
+                            cur = nxt;
+                        }
+                        _ => {
+                            exit = Some(nxt);
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    abort = true;
+                    break;
+                }
+            }
+        }
+        if abort || chain.len() < 4 || chain.len() > 1024 {
+            continue;
+        }
+        let exit = exit.unwrap();
+        let test_set: FxHashSet<usize> = chain.iter().map(|(t, _, _)| *t).collect();
+        if claimed.iter().any(|c| test_set.contains(c)) {
+            continue;
+        }
+        let lo = *chain.iter().map(|(_, k, _)| k).min().unwrap();
+        let hi = *chain.iter().map(|(_, k, _)| k).max().unwrap();
+        let m = chain.len() as i64;
+        if hi - lo + 1 != m || lo < -(1i64 << 31) || hi >= (1i64 << 31) {
+            continue;
+        }
+        let mut regions: Vec<FxHashSet<usize>> = Vec::new();
+        let mut ok = true;
+        for (i, (_, _, arm)) in chain.iter().enumerate() {
+            let next_test = if i + 1 < chain.len() { chain[i + 1].0 } else { exit };
+            let mut region: FxHashSet<usize> = FxHashSet::default();
+            if *arm == exit {
+                regions.push(region);
+                continue;
+            }
+            if test_set.contains(arm) || claimed.contains(arm) {
+                ok = false;
+                break;
+            }
+            let mut stack = vec![*arm];
+            while let Some(b) = stack.pop() {
+                if !region.insert(b) {
+                    continue;
+                }
+                if claimed.contains(&b) || regions.iter().any(|r| r.contains(&b)) {
+                    ok = false;
+                    break;
+                }
+                match &f.blocks[b].term {
+                    Some(Term::Jmp(x)) => {
+                        if *x != exit && *x != next_test {
+                            if test_set.contains(x) {
+                                ok = false;
+                                break;
+                            }
+                            stack.push(*x);
+                        }
+                    }
+                    Some(Term::Br { t, f: ff, .. }) => {
+                        for x in [*t, *ff] {
+                            if x != exit && x != next_test {
+                                if test_set.contains(&x) {
+                                    ok = false;
+                                    break;
+                                }
+                                stack.push(x);
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            regions.push(region);
+        }
+        if !ok {
+            continue;
+        }
+        let mut targets: Vec<usize> = vec![exit; m as usize];
+        for (_, k, arm) in &chain {
+            targets[(*k - lo) as usize] = *arm;
+        }
+        claimed.extend(test_set.iter().copied());
+        for region in &regions {
+            claimed.extend(region.iter().copied());
+        }
+        lowerings.push(Lowering {
+            head,
+            scrut,
+            base: lo,
+            targets,
+            default: exit,
+            tests: chain.iter().map(|(t, _, _)| *t).collect(),
+            regions,
+        });
+    }
+    // Phase B: apply (mutable view).
+    for lw in lowerings {
+        for (i, region) in lw.regions.iter().enumerate() {
+            let next_test = if i + 1 < lw.tests.len() { lw.tests[i + 1] } else { lw.default };
+            if next_test == lw.default {
+                continue;
+            }
+            for &b in region {
+                match &mut f.blocks[b].term {
+                    Some(Term::Jmp(x)) => {
+                        if *x == next_test {
+                            *x = lw.default;
+                        }
+                    }
+                    Some(Term::Br { t, f: ff, .. }) => {
+                        if *t == next_test {
+                            *t = lw.default;
+                        }
+                        if *ff == next_test {
+                            *ff = lw.default;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for tb in &lw.tests {
+            let blk = &mut f.blocks[*tb];
+            if let Some(last) = blk.ops.last() {
+                if let (Some(r), Op::Cmp { .. }) = (last.res, &last.op) {
+                    if uses.get(&r).copied().unwrap_or(0) <= 1 {
+                        blk.ops.pop();
+                    }
+                }
+            }
+        }
+        f.blocks[lw.head].term = Some(Term::JumpTable {
+            scrut: lw.scrut,
+            base: lw.base,
+            targets: lw.targets,
+            default: lw.default,
+        });
+    }
+}
+
+/// Cross-block slot forwarding: a slot with exactly one store site
+/// (and no address escape) whose store dominates a load can have
+/// that load replaced by a copy of the stored value. This is the
+/// dominated-span extension of `forward_stores` (which is
+/// block-local): it keeps loop-body let-bindings (dispatch values
+/// loaded once per iteration) in SSA registers instead of
+/// round-tripping them through frame homes for every block that
+/// reads them. Sound because the single store dominates the load,
+/// so every execution reaching the load last wrote that value.
+fn forward_slots(ctx: &Ctx, f: &mut IrFn, dominfo: &Option<DomInfo>) {
+    let Some(dom) = dominfo else { return };
+    // Collect single-store slots and escaped slots.
+    let mut store_site: FxHashMap<u32, (usize, usize, ValId)> = FxHashMap::default();
+    let mut store_count: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut escaped: FxHashSet<u32> = FxHashSet::default();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, ins) in b.ops.iter().enumerate() {
+            match &ins.op {
+                Op::Store(s, v) => {
+                    *store_count.entry(*s).or_insert(0) += 1;
+                    store_site.insert(*s, (bi, ii, *v));
+                }
+                Op::Addr { place } => {
+                    if let crate::ir::AddrPlace::Slot(s) = place {
+                        escaped.insert(*s);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let eligible = |s: u32| -> Option<(usize, usize, ValId)> {
+        if escaped.contains(&s) || store_count.get(&s).copied().unwrap_or(0) != 1 {
+            return None;
+        }
+        let sl = f.slots.get(s as usize)?;
+        if sl.mode == Mode::Mut || is_buffer_ty(ctx, sl.ty) {
+            return None;
+        }
+        store_site.get(&s).copied()
+    };
+    let mut changed_blocks: FxHashSet<usize> = FxHashSet::default();
+    // slots whose every load was substituted (store now dead)
+    let mut remaining_loads: FxHashMap<u32, u32> = FxHashMap::default();
+    for (_bi, b) in f.blocks.iter().enumerate() {
+        for ins in &b.ops {
+            if let Op::Load(s) = &ins.op {
+                if eligible(*s).is_some() {
+                    *remaining_loads.entry(*s).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    for (bi, b) in f.blocks.iter_mut().enumerate() {
+        for (ii, ins) in b.ops.iter_mut().enumerate() {
+            if let Op::Load(s) = &ins.op {
+                let s = *s;
+                if let Some((bs, is, v)) = eligible(s) {
+                    if dom.dominates(bs, bi) && (bs != bi || is < ii) {
+                        ins.op = Op::Copy(v);
+                        changed_blocks.insert(bi);
+                        if let Some(n) = remaining_loads.get_mut(&s) {
+                            *n -= 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Drop the store when no load of the slot remains anywhere.
+    if !remaining_loads.is_empty() {
+        let dead: FxHashSet<u32> = remaining_loads
+            .iter()
+            .filter(|(_, n)| **n == 0)
+            .map(|(s, _)| *s)
+            .collect();
+        if !dead.is_empty() {
+            for b in f.blocks.iter_mut() {
+                let before = b.ops.len();
+                b.ops.retain(|ins| !matches!(&ins.op, Op::Store(s, _) if dead.contains(s)));
+                if b.ops.len() != before {
+                    changed_blocks.insert(0); // any block changed; marker only
+                }
+            }
+        }
+    }
+    let _ = changed_blocks;
+}
+
 // ---------------------------------------------------------------------------
 // LICM for natural loops (pure non-trapping invariants only)
 // ---------------------------------------------------------------------------
@@ -1312,6 +1741,12 @@ fn inline_one(module: &mut Module, ci: usize, blk: usize, idx: usize, target: u3
     caller.blocks[cont].term = orig_term.map(|t| match t {
         Term::Ret(v) => Term::Ret(resolve(&sub, v)),
         Term::Br { cond, t, f } => Term::Br { cond: resolve(&sub, cond), t, f },
+        Term::JumpTable { scrut, base, targets, default } => Term::JumpTable {
+            scrut: resolve(&sub, scrut),
+            base,
+            targets,
+            default,
+        },
         Term::Jmp(t) => Term::Jmp(t),
     });
 
@@ -1341,6 +1776,15 @@ fn inline_one(module: &mut Module, ci: usize, blk: usize, idx: usize, target: u3
                 cond: val_map.get(cond.0 as usize).copied().unwrap_or(cond),
                 t: block_map.get(t).copied().unwrap_or(t),
                 f: block_map.get(f).copied().unwrap_or(f),
+            },
+            Term::JumpTable { scrut, base, targets, default } => Term::JumpTable {
+                scrut: val_map.get(scrut.0 as usize).copied().unwrap_or(scrut),
+                base,
+                targets: targets
+                    .iter()
+                    .map(|x| block_map.get(*x).copied().unwrap_or(*x))
+                    .collect(),
+                default: block_map.get(default).copied().unwrap_or(default),
             },
             Term::Ret(v) => {
                 // Store into result slot (if any) happens in this block.

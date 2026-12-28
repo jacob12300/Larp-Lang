@@ -94,6 +94,11 @@ pub enum Term {
     Jmp(usize),
     Br { cond: ValId, t: usize, f: usize },
     Ret(ValId),
+    /// Dense integer dispatch (M9): jump to
+    /// `targets[scrut - base]` when `0 <= scrut - base < len`,
+    /// else `default`. Produced by the optimizer's jump-table
+    /// lowering of cmp-chains (>= 4 dense equality tags).
+    JumpTable { scrut: ValId, base: i64, targets: Vec<usize>, default: usize },
 }
 
 #[derive(Clone, Debug)]
@@ -549,6 +554,7 @@ pub fn dce(f: &mut IrFn) {
             match t {
                 Term::Ret(v) => seed(*v, &live, &mut work),
                 Term::Br { cond, .. } => seed(*cond, &live, &mut work),
+                Term::JumpTable { scrut, .. } => seed(*scrut, &live, &mut work),
                 Term::Jmp(_) => {}
             }
         }

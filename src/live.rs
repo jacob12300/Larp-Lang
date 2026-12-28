@@ -193,7 +193,7 @@ impl LiveRuntime {
         let mut fuel = Fuel::default();
         let module = check::compile(&mut ctx, &forms, &mut fuel).map_err(|e| pipe_err(e.line(&ctx)))?;
         let entry = Self::entry_name(&module, &ctx);
-        let (obj, stats) = crate::x64::compile_native_entry(&ctx, &module, &entry, false, true, Abi::SysV)
+        let (obj, stats) = crate::x64::compile_native_entry(&ctx, &module, &entry, false, true, Abi::SysV, false)
             .map_err(|e| pipe_err(e.line(&ctx)))?;
         self.emit_and_flip(&ctx, &module, &obj, &stats)?;
         self.forms = Self::fn_forms(&ctx, &forms);
@@ -340,7 +340,7 @@ impl LiveRuntime {
         let mut fuel = Fuel::default();
         let module = check::compile(&mut ctx, &forms, &mut fuel).map_err(|e| pipe_err(e.line(&ctx)))?;
         let entry = Self::entry_name(&module, &ctx);
-        let (obj, stats) = crate::x64::compile_native_entry(&ctx, &module, &entry, false, true, Abi::SysV)
+        let (obj, stats) = crate::x64::compile_native_entry(&ctx, &module, &entry, false, true, Abi::SysV, false)
             .map_err(|e| pipe_err(e.line(&ctx)))?;
         self.emit_and_flip(&ctx, &module, &obj, &stats)?;
         self.forms = Self::fn_forms(&ctx, &forms);

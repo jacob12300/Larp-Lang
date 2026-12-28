@@ -37,6 +37,7 @@ struct Opts {
     emit_c_flag: bool,
     native: bool,
     no_opt: bool,
+    avx2: bool,
     target: Option<String>,
     with_eval: bool,
     timings: bool,
@@ -91,7 +92,7 @@ fn main() {
     if !matches!(cmd.as_str(), "parse" | "fmt" | "expand" | "eval" | "check" | "emit-c" | "build" | "run") {
         usage();
     }
-    let mut opts = Opts { out: None, freestanding: false, entry: None, emit_c_flag: false, native: false, no_opt: false, target: None, with_eval: false, timings: false };
+    let mut opts = Opts { out: None, freestanding: false, entry: None, emit_c_flag: false, native: false, no_opt: false, avx2: false, target: None, with_eval: false, timings: false };
     let mut path: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
@@ -123,6 +124,7 @@ fn main() {
             }
             "--native" => opts.native = true,
             "--no-opt" => opts.no_opt = true,
+            "--avx2" => opts.avx2 = true,
             "--opt" => opts.no_opt = false,
             "--with-eval" => opts.with_eval = true,
             "--timings" => opts.timings = true,
@@ -272,7 +274,7 @@ fn main() {
                         larp::regalloc::Abi::SysV
                     };
                     let t_e = std::time::Instant::now();
-                    let (obj, _stats) = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding, !opts.no_opt, abi) {
+                    let (obj, _stats) = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding, !opts.no_opt, abi, opts.avx2) {
                         Ok(o) => o,
                         Err(e) => fail(e.line(&ctx)),
                     };
@@ -331,7 +333,7 @@ fn main() {
                     opt::optimize_module(&ctx, &mut module);
                 }
                 let entry = opts.entry.clone().unwrap_or_else(|| "main".to_string());
-                let (obj, _stats) = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding, !opts.no_opt, larp::regalloc::Abi::SysV) {
+                let (obj, _stats) = match x64::compile_native_entry(&ctx, &module, &entry, opts.freestanding, !opts.no_opt, larp::regalloc::Abi::SysV, opts.avx2) {
                     Ok(o) => o,
                     Err(e) => fail(e.line(&ctx)),
                 };

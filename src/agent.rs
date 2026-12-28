@@ -132,7 +132,7 @@ fn xray(args: &[String]) -> i32 {
     let Some(entry) = entry_for(&ctx, &module, only) else {
         return fail1(format!("ERR|E900|{}:0:0|entry|no functions to compile", path));
     };
-    let (obj, stats) = match crate::x64::compile_native_entry(&ctx, &module, &entry, false, true, crate::regalloc::Abi::SysV) {
+    let (obj, stats) = match crate::x64::compile_native_entry(&ctx, &module, &entry, false, true, crate::regalloc::Abi::SysV, false) {
         Ok(v) => v,
         Err(e) => return fail1(e.line(&ctx)),
     };
@@ -354,7 +354,7 @@ fn validate_candidate(path: &str, cand_src: &str, sym: &str) -> Result<(), Strin
     let Some(entry) = entry_for(&ctx, &module, None) else {
         return Err(format!("ERR|E900|{}:0:0|entry|no entry function after patch", path));
     };
-    let (obj, _stats) = crate::x64::compile_native_entry(&ctx, &module, &entry, false, true, crate::regalloc::Abi::SysV).map_err(|e| e.line(&ctx))?;
+    let (obj, _stats) = crate::x64::compile_native_entry(&ctx, &module, &entry, false, true, crate::regalloc::Abi::SysV, false).map_err(|e| e.line(&ctx))?;
     let _ = crate::elf::assemble(&obj, false);
     Ok(())
 }

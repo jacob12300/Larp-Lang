@@ -444,6 +444,7 @@ impl<'a> Emitter<'a> {
                 match t {
                     Term::Ret(v) => mark(*v),
                     Term::Br { cond, .. } => mark(*cond),
+                    Term::JumpTable { scrut, .. } => mark(*scrut),
                     Term::Jmp(_) => {}
                 }
             }
@@ -523,6 +524,12 @@ impl<'a> Emitter<'a> {
                         targeted[*tt] = true;
                         targeted[*ff] = true;
                     }
+                    Term::JumpTable { targets, default, .. } => {
+                        for t in targets {
+                            targeted[*t] = true;
+                        }
+                        targeted[*default] = true;
+                    }
                     Term::Ret(_) => {}
                 }
             }
@@ -552,6 +559,12 @@ impl<'a> Emitter<'a> {
                             stack.push((*tt, false));
                             stack.push((*ff, false));
                         }
+                        Term::JumpTable { targets, default, .. } => {
+                            for t in targets {
+                                stack.push((*t, false));
+                            }
+                            stack.push((*default, false));
+                        }
                         Term::Ret(_) => {}
                     }
                 }
@@ -572,6 +585,14 @@ impl<'a> Emitter<'a> {
                 self.emit_ins(e, ir, ins);
             }
             match &blk.term {
+                Some(Term::JumpTable { scrut, base, targets, default }) => {
+                    self.line(&format!("switch ((uint64_t)t{} - ({}ull)) {{", scrut.0, base));
+                    for (i, t) in targets.iter().enumerate() {
+                        self.line(&format!("case {}: goto L{};", i, t));
+                    }
+                    self.line(&format!("default: goto L{};", default));
+                    self.line("}");
+                }
                 Some(Term::Jmp(x)) => self.line(&format!("goto L{};", x)),
                 Some(Term::Br { cond, t, f }) => {
                     self.line(&format!("if (t{}) goto L{};", cond.0, t));

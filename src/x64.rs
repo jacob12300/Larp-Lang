@@ -480,6 +480,35 @@ fn sse_op(e: &mut Enc, pre: u8, op: u8, reg: u8, m: &Mem, w: bool) {
     e.e1(op);
     e.modrm(reg, m);
 }
+
+/// 256-bit VEX-encoded op (0F map, W=0, L=1): `opc dst, src1, src2`.
+/// `src1=None` selects the VEX.vvvv=1111 form used by loads/stores.
+/// `pp`: 0 = no prefix (ps), 1 = 66 (pd).
+fn vex_op(e: &mut Enc, pp: u8, opc: u8, dst: u8, src1: Option<u8>, m: &Mem) {
+    let (x, b) = is_mem_reg(m);
+    let r: u8 = if dst >= 8 { 0 } else { 1 };
+    let xb: u8 = (if x { 0 } else { 1 } << 6) | (if b { 0 } else { 1 } << 5);
+    let vvvv: u8 = match src1 {
+        Some(s) => (!(s & 0xF)) & 0xF,
+        None => 0xF,
+    };
+    e.e1(0xC4);
+    e.e1((r << 7) | xb | 0x01); // m-mmmm = 00001 (0F)
+    e.e1((vvvv << 3) | 0x04 | pp); // W=0, L=1
+    e.e1(opc);
+    e.modrm(dst, m);
+}
+
+/// vbroadcastss (opc 0x18) / vbroadcastsd (0x19): ymm_dst, xmm_src.
+fn vex_broadcast(e: &mut Enc, opc: u8, dst: u8, src: u8) {
+    let r: u8 = if dst >= 8 { 0 } else { 1 };
+    let b: u8 = if src >= 8 { 0 } else { 1 };
+    e.e1(0xC4);
+    e.e1((r << 7) | 0x40 | (b << 5) | 0x02); // R, X=1, B, m-mmmm=00010 (0F38)
+    e.e1(0x7D); // W=0, vvvv=1111, L=1, pp=01 (66)
+    e.e1(opc);
+    e.e1(0xC0 | ((dst & 7) << 3) | (src & 7));
+}
 fn movsd_load(e: &mut Enc, d: u8, m: &Mem) {
     sse_op(e, 0xF2, 0x10, d, m, false);
 }
@@ -925,6 +954,9 @@ pub(crate) fn cmp_fusion_maps(ctx: &Ctx, ir: &IrFn) -> (crate::fxhash::FxHashSet
             Some(Term::Br { cond, .. }) => {
                 *uses.entry(*cond).or_insert(0) += 1;
             }
+            Some(Term::JumpTable { scrut, .. }) => {
+                *uses.entry(*scrut).or_insert(0) += 1;
+            }
             Some(Term::Ret(v)) => {
                 *uses.entry(*v).or_insert(0) += 1;
             }
@@ -1143,6 +1175,13 @@ struct FnGen<'a> {
     callee_saved: Vec<u8>,
     uses_alloc: bool,
     allow_simd: bool,
+    avx2: bool,
+    /// Resolved SIMD-loop pins for the entry currently emitting
+    /// (see gen_simd_entry); empty outside vector entries.
+    simd_pins: Vec<(BaseSrc, usize, u8)>,
+    simd_ivar_reg: Option<u8>,
+    simd_bound_reg: Option<u8>,
+    simd_inv_pins: Vec<(InvKey, u8)>,
     spills: u32,
     simd_loops: u32,
     frame_bytes: i32,
@@ -1153,6 +1192,100 @@ struct FnGen<'a> {
     sel_fuse: crate::fxhash::FxHashMap<ValId, (CmpOp, bool)>,
     bounds_seen: crate::fxhash::FxHashSet<(u32, u32)>,
     rodahdrs: &'a std::collections::HashMap<(String, u64, u64), String>,
+}
+
+
+/// Immediate dominators (Cooper et al.) over block indices;
+/// entry block 0 maps to itself, unreachable blocks to None.
+fn block_idoms(ir: &IrFn) -> Vec<Option<usize>> {
+    let n = ir.blocks.len();
+    let mut idom: Vec<Option<usize>> = vec![None; n];
+    if n == 0 {
+        return idom;
+    }
+    let succ_of = |b: usize| -> Vec<usize> {
+        match &ir.blocks[b].term {
+            Some(Term::Jmp(t)) => vec![*t],
+            Some(Term::Br { t, f, .. }) => vec![*t, *f],
+            Some(Term::JumpTable { targets, default, .. }) => {
+                let mut v = targets.clone();
+                v.push(*default);
+                v
+            }
+            _ => Vec::new(),
+        }
+    };
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for b in 0..n {
+        for s in succ_of(b) {
+            if s < n {
+                preds[s].push(b);
+            }
+        }
+    }
+    // Reverse postorder from the entry block.
+    let mut rpo: Vec<usize> = Vec::new();
+    let mut visited = vec![false; n];
+    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+    while let Some((b, done)) = stack.pop() {
+        if done {
+            rpo.push(b);
+            continue;
+        }
+        if visited[b] {
+            continue;
+        }
+        visited[b] = true;
+        stack.push((b, true));
+        for s in succ_of(b) {
+            if s < n && !visited[s] {
+                stack.push((s, false));
+            }
+        }
+    }
+    rpo.reverse();
+    let mut rpo_idx = vec![usize::MAX; n];
+    for (i, &b) in rpo.iter().enumerate() {
+        rpo_idx[b] = i;
+    }
+    fn intersect(
+        mut a: usize,
+        mut b: usize,
+        idom: &[Option<usize>],
+        rpo_idx: &[usize],
+    ) -> usize {
+        while a != b {
+            while rpo_idx[a] > rpo_idx[b] {
+                a = idom[a].expect("idom");
+            }
+            while rpo_idx[b] > rpo_idx[a] {
+                b = idom[b].expect("idom");
+            }
+        }
+        a
+    }
+    idom[0] = Some(0);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo.iter().skip(1) {
+            let mut new_idom: Option<usize> = None;
+            for &p in &preds[b] {
+                if idom[p].is_none() {
+                    continue;
+                }
+                new_idom = Some(match new_idom {
+                    None => p,
+                    Some(x) => intersect(x, p, &idom, &rpo_idx),
+                });
+            }
+            if new_idom.is_some() && idom[b] != new_idom {
+                idom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    idom
 }
 
 impl<'a> FnGen<'a> {
@@ -1625,16 +1758,37 @@ impl<'a> FnGen<'a> {
     /// Load one SoA column value. Column pointer must be in `colptr`,
     /// index var in `idx`; scalar result to `out`.
     fn col_load(&mut self, colptr: u8, col: ColKind, si: &ScalarInfo, idx: ValId, out: Src) {
+        // Index register: S1 is dead at every call site (callers
+        // pass colptr=S2 and use S1 only for the header load that
+        // precedes this call), so the direct arms skip the old
+        // push/pop-RCX dance. Fall back to saved RCX only if a
+        // future caller passes colptr==S1.
+        let use_rcx = colptr == S1;
+        let ireg = if use_rcx { RCX } else { S1 };
+        let save_rcx = |e: &mut Enc, d: u8| {
+            if use_rcx {
+                if d == RCX {
+                    let park = if colptr == R10 { R11 } else { R10 };
+                    pop_r(e, park);
+                } else {
+                    pop_r(e, RCX);
+                }
+            }
+        };
         match col {
             ColKind::Packed(bits) => {
                 let d = if let Src::Gpr(g) = out { g } else { S2 };
                 if matches!(bits, 8 | 16 | 32 | 64) {
                     // Byte-aligned column: elements are exactly
                     // bits/8 bytes, so a direct scaled load replaces
-                    // the imul + cross-word bit extraction.
-                    push_r(self.enc, RCX);
-                    self.load_gpr(self.val_var(idx), RCX);
-                    let m = Mem::Idx { base: colptr, index: RCX, scale: (bits / 8) as u8, disp: 0 };
+                    // the imul + cross-word bit extraction. When
+                    // d==ireg the load is read-modify-safe (the EA
+                    // uses the pre-load index value).
+                    if use_rcx {
+                        push_r(self.enc, RCX);
+                    }
+                    self.load_gpr(self.val_var(idx), ireg);
+                    let m = Mem::Idx { base: colptr, index: ireg, scale: (bits / 8) as u8, disp: 0 };
                     match (bits, si.signed) {
                         (64, _) => mov_r_m(self.enc, d, &m),
                         (32, true) => movsxd_m(self.enc, d, &m),
@@ -1642,13 +1796,10 @@ impl<'a> FnGen<'a> {
                         (_, true) => movsx_rm(self.enc, d, &m, bits),
                         _ => movzx_rm(self.enc, d, &m, bits),
                     }
-                    if d == RCX {
-                        let park = if colptr == R10 { R11 } else { R10 };
-                        pop_r(self.enc, park);
-                    } else {
-                        pop_r(self.enc, RCX);
-                    }
+                    save_rcx(self.enc, d);
                 } else {
+                    // Sub-byte packed column: keep the saved-RCX path
+                    // (bitld_dyn uses its own scratch conventions).
                     push_r(self.enc, RCX);
                     self.load_gpr(self.val_var(idx), RCX);
                     imul_imm(self.enc, RCX, RCX, bits as i32);
@@ -1670,25 +1821,24 @@ impl<'a> FnGen<'a> {
             }
             ColKind::Slot(bits) => {
                 let d = if let Src::Gpr(g) = out { g } else { S2 };
-                push_r(self.enc, RCX);
-                self.load_gpr(self.val_var(idx), RCX);
-                mov_r_m(self.enc, d, &Mem::Idx { base: colptr, index: RCX, scale: 8, disp: 0 });
-                if d == RCX {
-                    let park = if colptr == R10 { R11 } else { R10 };
-                    pop_r(self.enc, park);
-                } else {
-                    pop_r(self.enc, RCX);
+                if use_rcx {
+                    push_r(self.enc, RCX);
                 }
+                self.load_gpr(self.val_var(idx), ireg);
+                mov_r_m(self.enc, d, &Mem::Idx { base: colptr, index: ireg, scale: 8, disp: 0 });
+                save_rcx(self.enc, d);
                 let tmp = if d == S1 { S2 } else { S1 };
                 clean_bits(self.enc, d, bits, si.signed, tmp);
             }
             ColKind::F32 | ColKind::F64 => {
                 let xd = if let Src::Xmm(x) = out { x } else { 14 };
-                push_r(self.enc, RCX);
-                self.load_gpr(self.val_var(idx), RCX);
+                if use_rcx {
+                    push_r(self.enc, RCX);
+                }
+                self.load_gpr(self.val_var(idx), ireg);
                 let scale = if si.bits == 32 { 4 } else { 8 };
-                fload(self.enc, xd, &Mem::Idx { base: colptr, index: RCX, scale, disp: 0 }, si.bits);
-                pop_r(self.enc, RCX);
+                fload(self.enc, xd, &Mem::Idx { base: colptr, index: ireg, scale, disp: 0 }, si.bits);
+                save_rcx(self.enc, xd);
             }
         }
     }
@@ -1840,7 +1990,7 @@ impl<'a> FnGen<'a> {
         self.locs = out.locs;
         self.callee_saved = out.callee_saved.clone();
         let simd_plans = if self.allow_simd {
-            detect_simd(self.ctx, self.ir)
+            detect_simd(self.ctx, self.ir, self.avx2)
         } else {
             std::collections::HashMap::new()
         };
@@ -1893,10 +2043,21 @@ impl<'a> FnGen<'a> {
         self.total_below = align_up(area_end + sret_size + max_out, 16);
         self.sub_amt = self.total_below - 8 * self.callee_saved.len() as i32;
         self.frame_bytes = self.total_below + 8;
+        // Bounds-check dedup snapshots flow down the dominator
+        // tree: a block inherits its immediate dominator's seen-set
+        // (already emitted earlier in index order when available;
+        // empty otherwise, which is always safe). Within-block
+        // invalidations (stores/calls/addr) still clear as before.
+        let idoms = block_idoms(self.ir);
+        let mut bounds_snaps: Vec<crate::fxhash::FxHashSet<(u32, u32)>> =
+            vec![Default::default(); self.ir.blocks.len()];
         self.prologue();
         for bi in 0..self.ir.blocks.len() {
             self.enc.mark(&format!("__fn{}_b{}", self.fidx, bi));
-            self.bounds_seen.clear();
+            self.bounds_seen = match idoms.get(bi).copied().flatten() {
+                Some(d) if d != bi => bounds_snaps[d].clone(),
+                _ => Default::default(),
+            };
             if let Some(plan) = simd_plans.get(&bi) {
                 self.simd_loops += 1;
                 self.gen_simd_entry(plan);
@@ -1905,6 +2066,7 @@ impl<'a> FnGen<'a> {
             for ins in &ops {
                 self.gen_ins(ins);
             }
+            bounds_snaps[bi] = self.bounds_seen.clone();
             match &self.ir.blocks[bi].term {
                 Some(Term::Jmp(t)) => {
                     let l = format!("__fn{}_b{}", self.fidx, t);
@@ -1954,6 +2116,34 @@ impl<'a> FnGen<'a> {
                         test_rr(self.enc, S1, S1);
                         self.enc.jcc(CC_NE, &lt);
                         self.enc.jmp(&lf);
+                    }
+                }
+                Some(Term::JumpTable { scrut, base, targets, default }) => {
+                    // Relative-offset jump table emitted right
+                    // after the indirect jump; entries are PcRel32
+                    // fixups to the arm blocks patched by finish().
+                    self.load_gpr(self.val_var(*scrut), S1);
+                    if *base != 0 {
+                        alu_r_imm32(self.enc, 5, S1, *base as i32);
+                    }
+                    alu_r_imm32(self.enc, 7, S1, targets.len() as i32);
+                    let ldef = format!("__fn{}_b{}", self.fidx, default);
+                    self.enc.jcc(CC_AE, &ldef);
+                    let tbl = self.enc.fresh_label();
+                    lea(self.enc, S2, &Mem::Rip(tbl.clone()));
+                    lea(self.enc, S2, &Mem::Idx { base: S2, index: S1, scale: 4, disp: 0 });
+                    movsxd_m(self.enc, S1, &Mem::Off(S2, 0));
+                    lea(self.enc, S2, &Mem::Idx { base: S2, index: S1, scale: 1, disp: 4 });
+                    self.enc.rex(true, false, false, S2 >= 8);
+                    self.enc.e1(0xFF);
+                    self.enc.modrm(4, &Mem::Reg(S2));
+                    while self.enc.buf.len() % 4 != 0 {
+                        self.enc.e1(0xCC);
+                    }
+                    self.enc.mark(&tbl);
+                    for t in targets {
+                        let l = format!("__fn{}_b{}", self.fidx, t);
+                        self.enc.fixup_here(&l);
                     }
                 }
                 Some(Term::Ret(v)) => {
@@ -3892,6 +4082,11 @@ pub(crate) enum VExpr {
     /// `(as ivar f32)` induction cast: lanes are ivar+0..lanes as f32.
     /// Only planned for bits==32; entry guards bound <= i32::MAX.
     IvarCast { slot: u32 },
+    /// `(as (and (as ivar T) mask) f32)`: lanes are
+    /// (ivar+lane) & mask as f32. bits==32 only, mask < 2^31; the
+    /// ivar_cast entry guard (bound <= i32::MAX) keeps every lane
+    /// non-negative so the signed pandd/cvtdq2ps matches scalar.
+    AndCast { slot: u32, mask: u32 },
     Alu { op: AluOp, l: Box<VExpr>, r: Box<VExpr> },
 }
 
@@ -3900,6 +4095,13 @@ pub(crate) struct VGroup {
     pub(crate) dest_base: BaseSrc,
     pub(crate) dest_col: usize,
     pub(crate) expr: VExpr,
+}
+
+/// Loop-invariant scalar leaf identity (for broadcast pinning).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InvKey {
+    Slot(u32),
+    Val(ValId),
 }
 
 #[derive(Clone)]
@@ -3913,17 +4115,26 @@ pub(crate) struct SimdPlan {
     /// True when any group evaluates an ivar->f32 cast (needs the
     /// bound <= i32::MAX entry guard for cvtdq2ps signed lanes).
     pub(crate) ivar_cast: bool,
+    /// 256-bit AVX2 form (lanes doubled); only with `--avx2` and
+    /// never for ivar-cast plans. Default build stays SSE2.
+    pub(crate) wide: bool,
+    /// Pin requests (resolved against register allocation in
+    /// gen_simd_entry: a pin may only use a callee-saved register
+    /// that holds no live variable, else the request falls back to
+    /// the legacy reload path).
+    pub(crate) pin_cols: Vec<(BaseSrc, usize)>,
+    pub(crate) inv_pin_keys: Vec<InvKey>,
 }
 
 fn vexpr_has_ivarcast(e: &VExpr) -> bool {
     match e {
-        VExpr::IvarCast { .. } => true,
+        VExpr::IvarCast { .. } | VExpr::AndCast { .. } => true,
         VExpr::Alu { l, r, .. } => vexpr_has_ivarcast(l) || vexpr_has_ivarcast(r),
         _ => false,
     }
 }
 
-pub(crate) fn detect_simd(ctx: &Ctx, ir: &IrFn) -> std::collections::HashMap<usize, SimdPlan> {
+pub(crate) fn detect_simd(ctx: &Ctx, ir: &IrFn, wide: bool) -> std::collections::HashMap<usize, SimdPlan> {
     let mut out: std::collections::HashMap<usize, SimdPlan> = std::collections::HashMap::new();
     // def[v] = (block, op index)
     let mut def: Vec<Option<(usize, usize)>> = vec![None; ir.vals.len()];
@@ -3968,7 +4179,7 @@ pub(crate) fn detect_simd(ctx: &Ctx, ir: &IrFn) -> std::collections::HashMap<usi
         if !matches!(&ir.blocks[body].term, Some(Term::Jmp(t)) if *t == h) {
             continue;
         }
-        let Some(plan) = plan_body(ctx, ir, body, h, end, ivar_slot, bound, &defop, &defblock, &load_slot_of) else {
+        let Some(plan) = plan_body(ctx, ir, body, h, end, ivar_slot, bound, &defop, &defblock, &load_slot_of, wide) else {
             continue;
         };
         out.insert(body, plan);
@@ -3980,6 +4191,11 @@ fn succs_of(ir: &IrFn, b: usize) -> Vec<usize> {
     match &ir.blocks[b].term {
         Some(Term::Jmp(x)) => vec![*x],
         Some(Term::Br { t, f, .. }) => vec![*t, *f],
+        Some(Term::JumpTable { targets, default, .. }) => {
+            let mut v = targets.clone();
+            v.push(*default);
+            v
+        }
         _ => Vec::new(),
     }
 }
@@ -3995,6 +4211,7 @@ fn plan_body<'x>(
     defop: &dyn Fn(ValId) -> Option<&'x Op>,
     defblock: &dyn Fn(ValId) -> Option<usize>,
     load_slot_of: &dyn Fn(ValId) -> Option<u32>,
+    wide: bool,
 ) -> Option<SimdPlan> {
     let ops = &ir.blocks[body].ops;
     let is_tmp_slot = |s: u32| -> bool {
@@ -4099,6 +4316,7 @@ fn plan_body<'x>(
     let mut alu_defs: std::collections::HashMap<ValId, (AluOp, ValId, ValId)> = std::collections::HashMap::new();
     // ivar -> f32 casts usable as packed induction values.
     let mut cast_defs: std::collections::HashSet<ValId> = std::collections::HashSet::new();
+    let mut andcast_defs: std::collections::HashMap<ValId, u32> = std::collections::HashMap::new();
     let mut chains: std::collections::HashMap<ValId, (ValId, Vec<(u32, ValId)>)> = std::collections::HashMap::new();
     let mut groups_raw: Vec<(ValId, Vec<(u32, ValId)>)> = Vec::new(); // (dest base val, [(field|u32::MAX, exprval)])
     let mut leaf_bits: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -4108,6 +4326,39 @@ fn plan_body<'x>(
         match &ctx.types[bty.0 as usize] {
             TypeInfo::Soa { elem, tight, .. } => Some((0, *elem, *tight)),
             _ => None,
+        }
+    };
+    let chase_c = |mut v: ValId| -> ValId {
+        for _ in 0..4 {
+            match defop(v) {
+                Some(Op::Copy(x)) => v = *x,
+                _ => break,
+            }
+        }
+        v
+    };
+    let is_ivar_val = |v: ValId| -> bool {
+        let v = chase_c(resolve(v));
+        let v = match defop(v) {
+            Some(Op::Cast { a, .. }) => chase_c(*a),
+            _ => v,
+        };
+        load_slot_of(resolve(v)) == Some(ivar_slot)
+    };
+    let const_mask = |v: ValId| -> Option<u32> {
+        let v = chase_c(resolve(v));
+        let k = match defop(v) {
+            Some(Op::ConstI(k)) => *k,
+            Some(Op::Cast { a, .. }) => match defop(chase_c(resolve(*a))) {
+                Some(Op::ConstI(k)) => *k,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if (0..(1i64 << 31)).contains(&k) {
+            Some(k as u32)
+        } else {
+            None
         }
     };
     for (ii, ins) in ops.iter().enumerate() {
@@ -4191,6 +4442,14 @@ fn plan_body<'x>(
                 field_loads.insert(ins.res?, (base, *field, col));
             }
             Op::Alu { op, a, b } => {
+                // Int `(and (as ivar T) mask)` feeding an AndCast
+                // leaf below: classified here, consumed by the leaf.
+                if *op == AluOp::And
+                    && ((is_ivar_val(*a) && const_mask(*b).is_some())
+                        || (is_ivar_val(*b) && const_mask(*a).is_some()))
+                {
+                    continue;
+                }
                 let r = ins.res?;
                 let rty = ir.vals[r.0 as usize];
                 let si = scalar_of(ctx, rty)?;
@@ -4268,7 +4527,27 @@ fn plan_body<'x>(
                 // including f64 casts, keeps the loop scalar.
                 let r = ins.res?;
                 let si = scalar_of(ctx, *to)?;
-                if !si.float || si.bits != 32 {
+                if !si.float {
+                    // Int casts are only classified when they feed
+                    // an AndCast leaf: ivar widening `(as i i64)` or
+                    // a mask constant `(as 1023 i64)`. The value is
+                    // consumed through the AndCast leaf, so there is
+                    // nothing to record here.
+                    let mut av0 = *a;
+                    for _ in 0..8 {
+                        match defop(av0) {
+                            Some(Op::Copy(x)) => av0 = *x,
+                            _ => break,
+                        }
+                    }
+                    let ok = load_slot_of(resolve(av0)) == Some(ivar_slot)
+                        || matches!(defop(resolve(av0)), Some(Op::ConstI(_)));
+                    if !ok {
+                        return None;
+                    }
+                    continue;
+                }
+                if si.bits != 32 {
                     return None;
                 }
                 let mut av = *a;
@@ -4278,11 +4557,27 @@ fn plan_body<'x>(
                         _ => break,
                     }
                 }
-                if load_slot_of(resolve(av)) != Some(ivar_slot) {
-                    return None;
-                }
+                if load_slot_of(resolve(av)) == Some(ivar_slot) {
+                    leaf_bits.insert(32);
+                    cast_defs.insert(r);
+                } else {
+                // (and (as ivar T) mask) -> f32: masked induction
+                // (e.g. bench_step's `(and i 1023)` init pattern).
+                let mask = match defop(resolve(av))? {
+                    Op::Alu { op: AluOp::And, a, b } => {
+                        if is_ivar_val(*a) {
+                            const_mask(*b)
+                        } else if is_ivar_val(*b) {
+                            const_mask(*a)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }?;
                 leaf_bits.insert(32);
-                cast_defs.insert(r);
+                andcast_defs.insert(r, mask);
+                }
             }
             _ => return None,
         }
@@ -4314,6 +4609,7 @@ fn plan_body<'x>(
         elem_loads: &std::collections::HashMap<ValId, ValId>,
         alu_defs: &std::collections::HashMap<ValId, (AluOp, ValId, ValId)>,
         cast_defs: &std::collections::HashSet<ValId>,
+        andcast_defs: &std::collections::HashMap<ValId, u32>,
         stored_var_slots: &std::collections::HashSet<u32>,
         used_alu: &mut std::collections::HashSet<ValId>,
         used_field: &mut std::collections::HashSet<ValId>,
@@ -4326,6 +4622,9 @@ fn plan_body<'x>(
         let v = v0;
         if cast_defs.contains(&v) {
             return Some(VExpr::IvarCast { slot: ivar_slot });
+        }
+        if let Some(mask) = andcast_defs.get(&v) {
+            return Some(VExpr::AndCast { slot: ivar_slot, mask: *mask });
         }
         if let Some((base, _f, col)) = field_loads.get(&v) {
             used_field.insert(v);
@@ -4344,8 +4643,8 @@ fn plan_body<'x>(
         }
         if let Some((op, a, b)) = alu_defs.get(&v).cloned() {
             used_alu.insert(v);
-            let l = expr_of(ctx, ir, body, ivar_slot, bits, a, defop, defblock, load_slot_of, base_src_of, field_loads, elem_loads, alu_defs, cast_defs, stored_var_slots, used_alu, used_field, used_scalar, depth + 1)?;
-            let r = expr_of(ctx, ir, body, ivar_slot, bits, b, defop, defblock, load_slot_of, base_src_of, field_loads, elem_loads, alu_defs, cast_defs, stored_var_slots, used_alu, used_field, used_scalar, depth + 1)?;
+            let l = expr_of(ctx, ir, body, ivar_slot, bits, a, defop, defblock, load_slot_of, base_src_of, field_loads, elem_loads, alu_defs, cast_defs, andcast_defs, stored_var_slots, used_alu, used_field, used_scalar, depth + 1)?;
+            let r = expr_of(ctx, ir, body, ivar_slot, bits, b, defop, defblock, load_slot_of, base_src_of, field_loads, elem_loads, alu_defs, cast_defs, andcast_defs, stored_var_slots, used_alu, used_field, used_scalar, depth + 1)?;
             return Some(VExpr::Alu { op, l: Box::new(l), r: Box::new(r) });
         }
         match defop(v)? {
@@ -4359,7 +4658,7 @@ fn plan_body<'x>(
                 }
                 Some(VExpr::InvSlot(*s))
             }
-            Op::Copy(a) => expr_of(ctx, ir, body, ivar_slot, bits, *a, defop, defblock, load_slot_of, base_src_of, field_loads, elem_loads, alu_defs, cast_defs, stored_var_slots, used_alu, used_field, used_scalar, depth + 1),
+            Op::Copy(a) => expr_of(ctx, ir, body, ivar_slot, bits, *a, defop, defblock, load_slot_of, base_src_of, field_loads, elem_loads, alu_defs, cast_defs, andcast_defs, stored_var_slots, used_alu, used_field, used_scalar, depth + 1),
             _ => {
                 if defblock(v).map_or(false, |b| b != body) {
                     Some(VExpr::InvVal(v))
@@ -4398,7 +4697,7 @@ fn plan_body<'x>(
                 let f = st.fields.get(field as usize)?;
                 st.fields.iter().filter(|x| !x.pad).position(|x| x.name == f.name)?
             };
-            let e = expr_of(ctx, ir, body, ivar_slot, bits, exprval, defop, defblock, load_slot_of, &base_src_of, &field_loads, &elem_loads, &alu_defs, &cast_defs, &stored_var_slots, &mut used_alu, &mut used_field, &mut used_scalar, 0)?;
+            let e = expr_of(ctx, ir, body, ivar_slot, bits, exprval, defop, defblock, load_slot_of, &base_src_of, &field_loads, &elem_loads, &alu_defs, &cast_defs, &andcast_defs, &stored_var_slots, &mut used_alu, &mut used_field, &mut used_scalar, 0)?;
             groups.push(VGroup { dest_base: dest_base_src, dest_col: col, expr: e });
         }
         // Mark chain roots: find chains whose root matches any of these dest stores.
@@ -4428,14 +4727,78 @@ fn plan_body<'x>(
         return None;
     }
     let ivar_cast = groups.iter().any(|g| vexpr_has_ivarcast(&g.expr));
+    // Register pins for the vector cycle (see gen_simd_entry): the
+    // induction variable, distinct column pointers, the bound, and
+    // up to two invariant broadcasts stay in callee-saved registers
+    // (pushed/popped around the loop) instead of being reloaded
+    // from homes per leaf per iteration.
+    fn collect_col_pins(e: &VExpr, out: &mut Vec<(BaseSrc, usize)>) {
+        match e {
+            VExpr::Field { base, col } => {
+                let k = (*base, *col);
+                if !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+            VExpr::Scalar { base } => {
+                let k = (*base, 0);
+                if !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+            VExpr::Alu { l, r, .. } => {
+                collect_col_pins(l, out);
+                collect_col_pins(r, out);
+            }
+            _ => {}
+        }
+    }
+    fn collect_inv_pins(e: &VExpr, out: &mut Vec<InvKey>) {
+        match e {
+            VExpr::InvSlot(s) => {
+                let k = InvKey::Slot(*s);
+                if !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+            VExpr::InvVal(v) => {
+                let k = InvKey::Val(*v);
+                if !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+            VExpr::Alu { l, r, .. } => {
+                collect_inv_pins(l, out);
+                collect_inv_pins(r, out);
+            }
+            _ => {}
+        }
+    }
+    let mut col_keys: Vec<(BaseSrc, usize)> = Vec::new();
+    let mut inv_keys: Vec<InvKey> = Vec::new();
+    for g in &groups {
+        collect_col_pins(&g.expr, &mut col_keys);
+        collect_inv_pins(&g.expr, &mut inv_keys);
+        let dk = (g.dest_base, g.dest_col);
+        if !col_keys.contains(&dk) {
+            col_keys.push(dk);
+        }
+    }
+    inv_keys.truncate(2); // xmm12, xmm13 broadcast-pin candidates
+    // IvarCast builds its 4-lane pattern with 128-bit shuffles; keep
+    // those plans narrow even under --avx2.
+    let wide = wide && !ivar_cast;
     Some(SimdPlan {
         ivar_slot,
         bound,
-        lanes: 128 / bits,
+        lanes: if wide { 256 / bits } else { 128 / bits },
         bits,
         end_block: end,
         groups,
         ivar_cast,
+        wide,
+        pin_cols: col_keys,
+        inv_pin_keys: inv_keys,
     })
 }
 
@@ -4455,30 +4818,59 @@ impl<'a> FnGen<'a> {
     // vector-cycle wrapper in gen_simd_entry preserves it once around
     // the whole cycle; these helpers may clobber it freely (each one
     // reloads ivar into RCX itself).
-    fn simd_load_packed(&mut self, dst: u8, base: BaseSrc, col: usize, bits: u32, ivar_slot: u32) {
-        self.simd_colptr(base, col);
-        self.load_gpr(self.slot_var(ivar_slot), RCX);
-        let m = Mem::Idx { base: S2, index: RCX, scale: (bits / 8) as u8, disp: 0 };
-        if bits == 32 {
+    /// Column-pointer base register for a packed leaf: the plan's
+    /// pinned register when available, else the legacy S2 load.
+    fn simd_base_reg(&mut self, plan: &SimdPlan, base: BaseSrc, col: usize) -> u8 {
+        let _ = plan;
+        match self.simd_pins.iter().find(|(b, c, _)| *b == base && *c == col) {
+            Some((_, _, r)) => *r,
+            None => {
+                self.simd_colptr(base, col);
+                S2
+            }
+        }
+    }
+
+    fn simd_index_rcx(&mut self, plan: &SimdPlan) {
+        match self.simd_ivar_reg {
+            Some(ir) => mov_rr(self.enc, RCX, ir),
+            None => self.load_gpr(self.slot_var(plan.ivar_slot), RCX),
+        }
+    }
+
+    fn simd_load_packed(&mut self, dst: u8, base: BaseSrc, col: usize, plan: &SimdPlan) {
+        let bits = plan.bits;
+        let base_reg = self.simd_base_reg(plan, base, col);
+        self.simd_index_rcx(plan);
+        let m = Mem::Idx { base: base_reg, index: RCX, scale: (bits / 8) as u8, disp: 0 };
+        if plan.wide {
+            vex_op(self.enc, if bits == 32 { 0 } else { 1 }, 0x10, dst, None, &m);
+        } else if bits == 32 {
             sse_op(self.enc, 0, 0x10, dst, &m, false); // movups (packed)
         } else {
             sse_op(self.enc, 0x66, 0x10, dst, &m, false); // movupd
         }
     }
 
-    fn simd_store_packed(&mut self, src: u8, base: BaseSrc, col: usize, bits: u32, ivar_slot: u32) {
-        self.simd_colptr(base, col);
-        self.load_gpr(self.slot_var(ivar_slot), RCX);
-        let m = Mem::Idx { base: S2, index: RCX, scale: (bits / 8) as u8, disp: 0 };
-        if bits == 32 {
+    fn simd_store_packed(&mut self, src: u8, base: BaseSrc, col: usize, plan: &SimdPlan) {
+        let bits = plan.bits;
+        let base_reg = self.simd_base_reg(plan, base, col);
+        self.simd_index_rcx(plan);
+        let m = Mem::Idx { base: base_reg, index: RCX, scale: (bits / 8) as u8, disp: 0 };
+        if plan.wide {
+            vex_op(self.enc, if bits == 32 { 0 } else { 1 }, 0x11, src, None, &m);
+        } else if bits == 32 {
             sse_op(self.enc, 0, 0x11, src, &m, false); // movups
         } else {
             sse_op(self.enc, 0x66, 0x11, src, &m, false); // movupd
         }
     }
 
-    fn simd_broadcast(&mut self, dst: u8, bits: u32) {
-        if bits == 32 {
+    fn simd_broadcast(&mut self, dst: u8, bits: u32, wide: bool) {
+        if wide {
+            // vbroadcastss/sd ymm_dst, xmm_dst (in place).
+            vex_broadcast(self.enc, if bits == 32 { 0x18 } else { 0x19 }, dst, dst);
+        } else if bits == 32 {
             sse_op(self.enc, 0, 0xC6, dst, &Mem::Reg(dst), false); // shufps (no prefix form)
             self.enc.e1(0); // shufps imm8 = 0
         } else {
@@ -4489,18 +4881,36 @@ impl<'a> FnGen<'a> {
     fn simd_expr(&mut self, e: &VExpr, dst: u8, tmp: u8, plan: &SimdPlan) {
         match e {
             VExpr::Field { base, col } => {
-                self.simd_load_packed(dst, *base, *col, plan.bits, plan.ivar_slot);
+                self.simd_load_packed(dst, *base, *col, plan);
             }
             VExpr::Scalar { base } => {
-                self.simd_load_packed(dst, *base, 0, plan.bits, plan.ivar_slot);
+                self.simd_load_packed(dst, *base, 0, plan);
             }
             VExpr::InvSlot(s) => {
-                self.load_xmm(self.slot_var(*s), dst);
-                self.simd_broadcast(dst, plan.bits);
+                if let Some((_, r)) = self.simd_inv_pins.iter().find(|(k, _)| *k == InvKey::Slot(*s)) {
+                    let r = *r;
+                    if plan.wide {
+                        vex_op(self.enc, if plan.bits == 32 { 0 } else { 1 }, 0x10, dst, None, &Mem::Reg(r));
+                    } else {
+                        sse_op(self.enc, 0, 0x10, dst, &Mem::Reg(r), false); // movups dst, pin
+                    }
+                } else {
+                    self.load_xmm(self.slot_var(*s), dst);
+                    self.simd_broadcast(dst, plan.bits, plan.wide);
+                }
             }
             VExpr::InvVal(v) => {
-                self.load_xmm(self.val_var(*v), dst);
-                self.simd_broadcast(dst, plan.bits);
+                if let Some((_, r)) = self.simd_inv_pins.iter().find(|(k, _)| *k == InvKey::Val(*v)) {
+                    let r = *r;
+                    if plan.wide {
+                        vex_op(self.enc, if plan.bits == 32 { 0 } else { 1 }, 0x10, dst, None, &Mem::Reg(r));
+                    } else {
+                        sse_op(self.enc, 0, 0x10, dst, &Mem::Reg(r), false); // movups dst, pin
+                    }
+                } else {
+                    self.load_xmm(self.val_var(*v), dst);
+                    self.simd_broadcast(dst, plan.bits, plan.wide);
+                }
             }
             VExpr::ConstF(f) => {
                 if plan.bits == 32 {
@@ -4510,7 +4920,7 @@ impl<'a> FnGen<'a> {
                     mov_r_imm64(self.enc, S1, f.to_bits());
                     movq_xmm_r(self.enc, dst, S1);
                 }
-                self.simd_broadcast(dst, plan.bits);
+                self.simd_broadcast(dst, plan.bits, plan.wide);
             }
             VExpr::IvarCast { slot } => {
                 // dst = [i, i+1, i+2, i+3] as f32 (bits==32 only; the
@@ -4524,8 +4934,32 @@ impl<'a> FnGen<'a> {
                 sse_op(self.enc, 0x66, 0x62, tmp, &Mem::Reg(dst), false); // punpckldq tmp,dst -> [0,1,2,3] (interleave)
                 self.load_gpr(self.slot_var(*slot), S1);
                 movd_xmm_r32(self.enc, dst, S1);
-                self.simd_broadcast(dst, 32); // [i,i,i,i]
+                self.simd_broadcast(dst, 32, false); // [i,i,i,i]
                 sse_op(self.enc, 0x66, 0xFE, dst, &Mem::Reg(tmp), false); // paddd
+                sse_op(self.enc, 0, 0x5B, dst, &Mem::Reg(dst), false); // cvtdq2ps
+            }
+            VExpr::AndCast { slot, mask } => {
+                // dst = [(i+k) & mask for k=0..3] as f32. Same int
+                // induction build as IvarCast, then pandd with the
+                // broadcast mask before cvtdq2ps. Narrow plans only
+                // (ivar_cast plans never widen). Scalar semantics:
+                // (i64)(ivar+lane) & mask < 2^31, non-negative under
+                // the bound guard, so the signed lanes match.
+                debug_assert_eq!(plan.bits, 32);
+                debug_assert!(!plan.wide);
+                mov_r_imm64(self.enc, S1, 0x0000_0002_0000_0000);
+                movq_xmm_r(self.enc, tmp, S1); // tmp = [0,2,0,0]
+                mov_r_imm64(self.enc, S1, 0x0000_0003_0000_0001);
+                movq_xmm_r(self.enc, dst, S1); // dst = [1,3,0,0]
+                sse_op(self.enc, 0x66, 0x62, tmp, &Mem::Reg(dst), false); // punpckldq tmp,dst -> [0,1,2,3]
+                self.load_gpr(self.slot_var(*slot), S1);
+                movd_xmm_r32(self.enc, dst, S1);
+                self.simd_broadcast(dst, 32, false); // [i,i,i,i]
+                sse_op(self.enc, 0x66, 0xFE, dst, &Mem::Reg(tmp), false); // paddd -> [i..i+3]
+                mov_r_imm32z(self.enc, S1, *mask);
+                movd_xmm_r32(self.enc, tmp, S1);
+                self.simd_broadcast(tmp, 32, false); // [mask x4]
+                sse_op(self.enc, 0x66, 0xDB, dst, &Mem::Reg(tmp), false); // pandd
                 sse_op(self.enc, 0, 0x5B, dst, &Mem::Reg(dst), false); // cvtdq2ps
             }
             VExpr::Alu { op, l, r } => {
@@ -4545,16 +4979,36 @@ impl<'a> FnGen<'a> {
                     self.simd_expr(l, dst, tmp, plan);
                 } else if l_alu && r_alu {
                     self.simd_expr(l, dst, tmp, plan);
-                    sub_rsp(self.enc, 16);
-                    sse_op(self.enc, pre, 0x11, dst, &Mem::Off(RSP, 0), false);
+                    let spill: i32 = if plan.wide { 32 } else { 16 };
+                    sub_rsp(self.enc, spill);
+                    if plan.wide {
+                        vex_op(self.enc, if pre == 0 { 0 } else { 1 }, 0x11, dst, None, &Mem::Off(RSP, 0));
+                    } else {
+                        sse_op(self.enc, pre, 0x11, dst, &Mem::Off(RSP, 0), false);
+                    }
                     self.simd_expr(r, tmp, dst, plan);
-                    sse_op(self.enc, pre, 0x10, dst, &Mem::Off(RSP, 0), false);
-                    add_rsp(self.enc, 16);
+                    if plan.wide {
+                        vex_op(self.enc, if pre == 0 { 0 } else { 1 }, 0x10, dst, None, &Mem::Off(RSP, 0));
+                    } else {
+                        sse_op(self.enc, pre, 0x10, dst, &Mem::Off(RSP, 0), false);
+                    }
+                    add_rsp(self.enc, spill);
                 } else {
                     self.simd_expr(l, dst, tmp, plan);
                     self.simd_expr(r, tmp, dst, plan);
                 }
-                sse_op(self.enc, pre, opc, dst, &Mem::Reg(tmp), false);
+                if plan.wide {
+                    vex_op(
+                        self.enc,
+                        if pre == 0 { 0 } else { 1 },
+                        opc,
+                        dst,
+                        Some(dst),
+                        &Mem::Reg(tmp),
+                    );
+                } else {
+                    sse_op(self.enc, pre, opc, dst, &Mem::Reg(tmp), false);
+                }
             }
         }
     }
@@ -4564,15 +5018,97 @@ impl<'a> FnGen<'a> {
         let tail = self.enc.fresh_label();
         let end_label = format!("__fn{}_b{}", self.fidx, plan.end_block);
         let iv = self.slot_var(plan.ivar_slot);
+        // Resolve the plan's pin requests against this function's
+        // allocation: a GPR pin may only use a callee-saved register
+        // (RBX, R12-R15) that holds no live variable, and an xmm
+        // broadcast pin only xmm12/13 when regalloc left them free.
+        // Unresolved requests fall back to the legacy reload paths.
+        let mut pool: Vec<u8> = vec![RBX, 12, 13, 14, 15];
+        pool.retain(|r| !self.locs.iter().any(|l| matches!(l, Loc::Gpr(g) if g == r)));
+        self.simd_ivar_reg = if pool.is_empty() { None } else { Some(pool.remove(0)) };
+        let resolved_pins: Vec<(BaseSrc, usize, u8)> = plan
+            .pin_cols
+            .iter()
+            .filter_map(|(b, c)| {
+                if pool.is_empty() {
+                    None
+                } else {
+                    Some((*b, *c, pool.remove(0)))
+                }
+            })
+            .collect();
+        self.simd_pins = resolved_pins;
+        self.simd_bound_reg = if pool.is_empty() { None } else { Some(pool.remove(0)) };
+        let resolved_inv: Vec<(InvKey, u8)> = plan
+            .inv_pin_keys
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| {
+                let r = 12 + i as u8;
+                if self.locs.iter().any(|l| matches!(l, Loc::Xmm(g) if *g == r)) {
+                    None
+                } else {
+                    Some((*k, r))
+                }
+            })
+            .collect();
+        self.simd_inv_pins = resolved_inv;
+        let ivar_reg = self.simd_ivar_reg;
+        let bound_reg = self.simd_bound_reg;
+        let pins = self.simd_pins.clone();
+        let inv_pins = self.simd_inv_pins.clone();
         // Preserve RCX (allocatable; the packed index register) once
         // around the whole vector cycle instead of per leaf.
         push_r(self.enc, RCX);
+        // Plan register pins: induction variable, column pointers,
+        // bound (RBX/R12-R15, callee-saved) are pushed here and
+        // popped in reverse at the tail. They are loaded once on
+        // entry; the stored ivar is written back at the tail so the
+        // scalar remainder sees the advanced counter.
+        let mut pin_regs: Vec<u8> = Vec::new();
+        if let Some(r) = ivar_reg {
+            pin_regs.push(r);
+        }
+        for (_, _, r) in &pins {
+            pin_regs.push(*r);
+        }
+        if let Some(r) = bound_reg {
+            pin_regs.push(r);
+        }
+        for &r in &pin_regs {
+            push_r(self.enc, r);
+        }
+        if let Some(ir) = ivar_reg {
+            self.load_gpr(iv, ir);
+        }
+        if let Some(br) = bound_reg {
+            self.load_gpr(self.val_var(plan.bound), br);
+        }
+        for (b, c, r) in &pins {
+            match b {
+                BaseSrc::Slot(s) => self.load_gpr(self.slot_var(*s), S1),
+                BaseSrc::Val(v) => self.load_gpr(self.val_var(*v), S1),
+            }
+            mov_r_m(self.enc, *r, &Mem::Off(S1, (8 + 8 * c) as i32));
+        }
+        for (k, r) in &inv_pins {
+            match k {
+                InvKey::Slot(s) => self.load_xmm(self.slot_var(*s), *r),
+                InvKey::Val(v) => self.load_xmm(self.val_var(*v), *r),
+            }
+            self.simd_broadcast(*r, plan.bits, plan.wide);
+        }
         // Vector loop condition: ivar + lanes <= bound (unsigned).
         self.enc.mark(&top);
-        self.load_gpr(self.val_var(plan.bound), S1);
-        self.load_gpr(iv, RCX);
+        self.simd_index_rcx(plan);
         alu_r_imm8(self.enc, 0, RCX, plan.lanes as i8);
-        cmp_rr(self.enc, RCX, S1);
+        match bound_reg {
+            Some(br) => cmp_rr(self.enc, RCX, br),
+            None => {
+                self.load_gpr(self.val_var(plan.bound), S1);
+                cmp_rr(self.enc, RCX, S1);
+            }
+        }
         self.enc.jcc(CC_A, &tail);
         if plan.ivar_cast {
             // cvtdq2ps treats lanes as signed: require bound <= i32::MAX
@@ -4584,14 +5120,34 @@ impl<'a> FnGen<'a> {
         }
         for g in &plan.groups.clone() {
             self.simd_expr(&g.expr, 14, 15, plan);
-            self.simd_store_packed(14, g.dest_base, g.dest_col, plan.bits, plan.ivar_slot);
+            self.simd_store_packed(14, g.dest_base, g.dest_col, plan);
         }
-        self.load_gpr(iv, S1);
-        alu_r_imm8(self.enc, 0, S1, plan.lanes as i8);
-        self.store_gpr(iv, S1);
+        match ivar_reg {
+            Some(ir) => {
+                alu_r_imm8(self.enc, 0, ir, plan.lanes as i8);
+            }
+            None => {
+                self.load_gpr(iv, S1);
+                alu_r_imm8(self.enc, 0, S1, plan.lanes as i8);
+                self.store_gpr(iv, S1);
+            }
+        }
         self.enc.jmp(&top);
         // Scalar tail: if ivar >= bound exit the loop entirely.
         self.enc.mark(&tail);
+        if plan.wide {
+            // vzeroupper: no dirty ymm upper state leaks into the
+            // scalar remainder (or the function epilogue path).
+            self.enc.e1(0xC5);
+            self.enc.e1(0xF8);
+            self.enc.e1(0x77);
+        }
+        if let Some(ir) = ivar_reg {
+            self.store_gpr(iv, ir);
+        }
+        for &r in pin_regs.iter().rev() {
+            pop_r(self.enc, r);
+        }
         pop_r(self.enc, RCX);
         self.load_gpr(iv, S1);
         self.load_gpr(self.val_var(plan.bound), S2);
@@ -4600,6 +5156,10 @@ impl<'a> FnGen<'a> {
         // Fall through into the original scalar body ops; its terminator
         // jumps to the header, which re-enters this block (vector check
         // first, then the tail check) until the bound is reached.
+        self.simd_pins.clear();
+        self.simd_ivar_reg = None;
+        self.simd_bound_reg = None;
+        self.simd_inv_pins.clear();
     }
 }
 
@@ -4660,14 +5220,14 @@ pub(crate) fn reachable_fns(ctx: &Ctx, module: &Module, entry: &str) -> LResult<
 /// Compile a checked module to a native object (code + fixups + rodata).
 pub fn compile_native(ctx: &Ctx, module: &Module, freestanding: bool) -> LResult<ObjectFile> {
     let entry_name = if freestanding { "kernel".to_string() } else { "main".to_string() };
-    let (obj, _stats) = compile_native_entry(ctx, module, &entry_name, freestanding, true, Abi::SysV)?;
+    let (obj, _stats) = compile_native_entry(ctx, module, &entry_name, freestanding, true, Abi::SysV, false)?;
     Ok(obj)
 }
 
 
 /// Encode one function body into `enc` (register allocation included),
 /// returning its stats and whether it uses the bump allocator.
-fn encode_one_x64(ctx: &Ctx, module: &Module, i: usize, e: &FnInfo, enc: &mut Enc, allow_simd: bool, abi: Abi, rodahdrs: &std::collections::HashMap<(String, u64, u64), String>) -> (FnStats, bool) {
+fn encode_one_x64(ctx: &Ctx, module: &Module, i: usize, e: &FnInfo, enc: &mut Enc, allow_simd: bool, abi: Abi, avx2: bool, rodahdrs: &std::collections::HashMap<(String, u64, u64), String>) -> (FnStats, bool) {
     let ir = e.ir.as_ref().unwrap();
     let start = enc.buf.len();
     enc.mark(&format!("__fn_{}", i));
@@ -4700,6 +5260,11 @@ fn encode_one_x64(ctx: &Ctx, module: &Module, i: usize, e: &FnInfo, enc: &mut En
             callee_saved: Vec::new(),
             uses_alloc: false,
             allow_simd,
+            avx2,
+            simd_pins: Vec::new(),
+            simd_ivar_reg: None,
+            simd_bound_reg: None,
+            simd_inv_pins: Vec::new(),
             spills: 0,
             simd_loops: 0,
             frame_bytes: 0,
@@ -4741,6 +5306,7 @@ pub fn compile_native_entry(
     freestanding: bool,
     allow_simd: bool,
     abi: Abi,
+    avx2: bool,
 ) -> LResult<(ObjectFile, CompileStats)> {
     let _ = freestanding;
     let (live, bss_size) = reachable_fns(ctx, module, entry_name)?;
@@ -4754,7 +5320,7 @@ pub fn compile_native_entry(
     if threads <= 1 {
         for &i in &live {
             let e = &module.entries[i];
-            let (st, ua) = encode_one_x64(ctx, module, i, e, &mut enc, allow_simd, abi, &hdr_map);
+            let (st, ua) = encode_one_x64(ctx, module, i, e, &mut enc, allow_simd, abi, avx2, &hdr_map);
             uses_alloc |= ua;
             per_fn[i] = st;
         }
@@ -4781,7 +5347,7 @@ pub fn compile_native_entry(
                     let mut ua_any = false;
                     for &i in part {
                         let e = &module.entries[i];
-                        let (st, ua) = encode_one_x64(ctx, module, i, e, &mut enc, allow_simd, abi, hdr_map_ref);
+                        let (st, ua) = encode_one_x64(ctx, module, i, e, &mut enc, allow_simd, abi, avx2, hdr_map_ref);
                         ua_any |= ua;
                         stats.push((i, st));
                     }

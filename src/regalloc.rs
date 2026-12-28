@@ -204,6 +204,12 @@ fn rpo_order(f: &IrFn) -> Vec<usize> {
                     stack.push((*tt, false));
                     stack.push((*ff, false));
                 }
+                Term::JumpTable { targets, default, .. } => {
+                    for t in targets {
+                        stack.push((*t, false));
+                    }
+                    stack.push((*default, false));
+                }
                 Term::Ret(_) => {}
             }
         }
@@ -221,6 +227,11 @@ fn succs(f: &IrFn, b: usize) -> Vec<usize> {
     match &f.blocks[b].term {
         Some(Term::Jmp(x)) => vec![*x],
         Some(Term::Br { t, f: ff, .. }) => vec![*t, *ff],
+        Some(Term::JumpTable { targets, default, .. }) => {
+            let mut v = targets.clone();
+            v.push(*default);
+            v
+        }
         _ => Vec::new(),
     }
 }
@@ -399,6 +410,7 @@ fn allocate_inner(f: &IrFn, vc: &VarClass, set: &RegSet) -> AllocOut {
         if let Some(t) = &f.blocks[b].term {
             let uses: Vec<ValId> = match t {
                 Term::Br { cond, .. } => vec![*cond],
+                Term::JumpTable { scrut, .. } => vec![*scrut],
                 Term::Ret(v) => vec![*v],
                 Term::Jmp(_) => Vec::new(),
             };
@@ -502,6 +514,7 @@ fn allocate_inner(f: &IrFn, vc: &VarClass, set: &RegSet) -> AllocOut {
             let tp = block_end[b];
             match t {
                 Term::Br { cond, .. } => upd_end(&mut ends, var_val(*cond), tp),
+                Term::JumpTable { scrut, .. } => upd_end(&mut ends, var_val(*scrut), tp),
                 Term::Ret(v) => upd_end(&mut ends, var_val(*v), tp),
                 Term::Jmp(_) => {}
             }
@@ -546,6 +559,67 @@ fn allocate_inner(f: &IrFn, vc: &VarClass, set: &RegSet) -> AllocOut {
         intervals.push(Interval { var: v as u32, start: s, end: e, weight: w, hint, crosses_call, crosses_alloc });
     }
     intervals.sort_by_key(|i| (i.start, i.var));
+
+    // Pin loop-carried slots (M9 experiment): slots with at least
+    // two stores, one inside a nested loop, that stay live through
+    // depth>=2 blocks earn callee-saved registers up front, instead
+    // of losing the density-based spill choice to short-lived
+    // values and round-tripping through frame homes every
+    // iteration (dispatch-loop pc/acc patterns).
+    let mut pinned_vars: Vec<u32> = Vec::new();
+    let mut pinned_regs: Vec<u8> = Vec::new();
+    {
+        let mut slot_uw = vec![0u64; nslots];
+        let mut stores_total = vec![0u32; nslots];
+        let mut stores_in_loop = vec![0u32; nslots];
+        for b in 0..nblk {
+            for (i, ins) in f.blocks[b].ops.iter().enumerate() {
+                let w = pt_weight.get(ins_point[b][i] as usize).copied().unwrap_or(1);
+                match &ins.op {
+                    Op::Load(s) => {
+                        slot_uw[*s as usize] += w;
+                    }
+                    Op::Store(s, _) => {
+                        slot_uw[*s as usize] += w;
+                        stores_total[*s as usize] += 1;
+                        if depths[b] >= 1 {
+                            stores_in_loop[*s as usize] += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut hot = vec![false; nslots];
+        for b in 0..nblk {
+            if depths[b] >= 2 {
+                for v in live_in[b].iter().chain(live_out[b].iter()) {
+                    if (*v as usize) < nslots {
+                        hot[*v as usize] = true;
+                    }
+                }
+            }
+        }
+        let mut cand: Vec<u32> = (0..nslots as u32)
+            .filter(|&v| {
+                let v = v as usize;
+                hot[v]
+                    && !vc.mem[v]
+                    && !vc.float[v]
+                    && slot_uw[v] > 0
+                    && stores_total[v] >= 2
+                    && stores_in_loop[v] >= 1
+            })
+            .collect();
+        cand.sort_by_key(|&v| std::cmp::Reverse(slot_uw[v as usize]));
+        let kmax = set.callee_gpr.len().min(2);
+        for (i, v) in cand.into_iter().take(kmax).enumerate() {
+            let r = set.callee_gpr[i];
+            locs[v as usize] = Loc::Gpr(r);
+            pinned_vars.push(v);
+            pinned_regs.push(r);
+        }
+    }
 
     let mut spill_count: u32 = 0;
     let mut scan = |ivs: &mut Vec<Interval>, pool: &[u8], callee_pool: &[u8], alloc_restricts: bool, mk: &dyn Fn(u8) -> Loc| {
@@ -672,13 +746,22 @@ fn allocate_inner(f: &IrFn, vc: &VarClass, set: &RegSet) -> AllocOut {
     let mut gpr_ivs: Vec<Interval> = Vec::new();
     let mut xmm_ivs: Vec<Interval> = Vec::new();
     for iv in intervals {
+        if pinned_vars.contains(&iv.var) {
+            continue;
+        }
         if vc.float[iv.var as usize] {
             xmm_ivs.push(iv);
         } else {
             gpr_ivs.push(iv);
         }
     }
-    scan(&mut gpr_ivs, &set.gpr, &set.callee_gpr, true, &|r| Loc::Gpr(r));
+    let gpr_pool: Vec<u8> = set
+        .gpr
+        .iter()
+        .copied()
+        .filter(|r| !pinned_regs.contains(r))
+        .collect();
+    scan(&mut gpr_ivs, &gpr_pool, &set.callee_gpr, true, &|r| Loc::Gpr(r));
     // SysV: every xmm is caller-saved, so call-crossing float values spill
     // to homes (empty callee pool). Win64: xmm6-13 are callee-saved (the
     // emitter saves/restores xmm6-15), so crossing intervals may live there.
