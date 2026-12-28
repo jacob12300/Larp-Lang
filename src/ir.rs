@@ -57,12 +57,15 @@ pub enum Op {
     Untag { sum: ValId },
     Payload { sum: ValId, variant: u32 },
     Len { base: ValId },
-    Slice { base: ValId, len: ValId },
+    Slice { base: ValId, off: Option<ValId>, len: ValId },
     Alloc { ty: TypeId, len: ValId },
     Addr { place: AddrPlace },
     Bswap { a: ValId, ty: TypeId },
     Fence,
     Trap,
+    /// Raw OS syscall: `nr` plus six arguments, i64 result (the
+    /// kernel clobbers registers like a call; never folded away).
+    Syscall { nr: ValId, args: [ValId; 6] },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -120,6 +123,12 @@ impl Op {
         match self {
             Op::Copy(a) | Op::Cast { a, .. } | Op::Bswap { a, .. } => f(*a),
             Op::Load(_) | Op::ConstI(_) | Op::ConstF(_) | Op::ConstBool(_) | Op::Fence | Op::Trap => {}
+            Op::Syscall { nr, args } => {
+                f(*nr);
+                for a in args {
+                    f(*a);
+                }
+            }
             Op::Store(_, a) => f(*a),
             Op::Alu { a, b, .. } | Op::Cmp { a, b, .. } => {
                 f(*a);
@@ -168,8 +177,11 @@ impl Op {
             Op::Untag { sum } => f(*sum),
             Op::Payload { sum, .. } => f(*sum),
             Op::Len { base } => f(*base),
-            Op::Slice { base, len } => {
+            Op::Slice { base, off, len } => {
                 f(*base);
+                if let Some(o) = off {
+                    f(*o);
+                }
                 f(*len);
             }
             Op::Alloc { len, .. } => f(*len),
@@ -187,6 +199,12 @@ impl Op {
         match self {
             Op::Copy(a) | Op::Cast { a, .. } | Op::Bswap { a, .. } => vec![*a],
             Op::Load(_) | Op::ConstI(_) | Op::ConstF(_) | Op::ConstBool(_) | Op::Fence | Op::Trap => Vec::new(),
+            Op::Syscall { nr, args } => {
+                let mut v = Vec::with_capacity(7);
+                v.push(*nr);
+                v.extend(args.iter().copied());
+                v
+            }
             Op::Store(_, a) => vec![*a],
             Op::Alu { a, b, .. } | Op::Cmp { a, b, .. } => vec![*a, *b],
             Op::Sel { c, a, b } => vec![*c, *a, *b],
@@ -208,7 +226,12 @@ impl Op {
             Op::Untag { sum } => vec![*sum],
             Op::Payload { sum, .. } => vec![*sum],
             Op::Len { base } => vec![*base],
-            Op::Slice { base, len } => vec![*base, *len],
+            Op::Slice { base, off, len } => {
+                let mut v = vec![*base];
+                if let Some(o) = off { v.push(*o); }
+                v.push(*len);
+                v
+            }
             Op::Alloc { len, .. } => vec![*len],
             Op::Addr { place } => match place {
                 AddrPlace::Slot(_) => Vec::new(),
@@ -221,7 +244,7 @@ impl Op {
         // Trapping ALU ops and bounds-checked loads must execute even
         // when their result is dead, or optimizers that drop the use
         // (folding, DCE) would silently remove the trap.
-        matches!(self, Op::Store(..) | Op::IndexSt { .. } | Op::Call { .. } | Op::Fence | Op::Trap | Op::Alloc { .. } | Op::Addr { .. })
+        matches!(self, Op::Store(..) | Op::IndexSt { .. } | Op::Call { .. } | Op::Fence | Op::Trap | Op::Syscall { .. } | Op::Alloc { .. } | Op::Addr { .. })
             || matches!(self, Op::Alu { op: AluOp::Add | AluOp::Sub | AluOp::Mul | AluOp::Div, .. })
             || matches!(self, Op::IndexLd { len: Some(_), .. })
     }

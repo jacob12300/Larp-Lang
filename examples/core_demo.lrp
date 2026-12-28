@@ -1,0 +1,26 @@
+;; examples/core_demo.lrp — M6 dogfood demo: core contracts +
+;; sys_linux zero-libc syscalls + sim determinism, one pipeline.
+;; Expected stdout (exact): "core_demo ok" + newline, exit 0.
+;; On any stage failure nothing is printed and the exit code is
+;; the failing stage number (1 wr / 2 rd / 5 rng).
+;; Pool/clock/file wrappers are exercised in tests/m6.rs; this
+;; demo stays small enough for the freestanding <8KB budget.
+(import "../lib/core.lrp")
+(import "../lib/sys_linux.lrp")
+(import "../lib/sim.lrp")
+
+(fn main [] i32
+  (let [s (Sys 0)
+        st (as 0 i32)
+        buf [(as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8)]]
+    (do
+      (let [w (Writer (slice buf) 0)]
+        (do (match (wr-u32be ~w (as 305419896 u32)) (ok n (set st 0)) (err e (set st 1)))))
+      (let [r (Reader (slice buf) 0)]
+        (do (match (rd-u32be ~r) (ok v (when (!= v 305419896) (set st 3))) (err e (set st 4)))))
+      (let [ra (sim-rng-new 42) rb (sim-rng-new 42) eq (as 1 i32)]
+        (do (for i 100 (when (= eq 1) (unless (= (sim-rng-next ~ra) (sim-rng-next ~rb)) (set eq 0))))
+            (unless (= eq 1) (set st 5))))
+      (if (= st 0)
+          (do (sys-stdout-write ~s (slice [(as 99 u8) (as 111 u8) (as 114 u8) (as 101 u8) (as 95 u8) (as 100 u8) (as 101 u8) (as 109 u8) (as 111 u8) (as 32 u8) (as 111 u8) (as 107 u8) (as 10 u8)])) 0)
+          st))))

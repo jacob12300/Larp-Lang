@@ -215,3 +215,71 @@ impl Default for Ctx {
         Ctx::new()
     }
 }
+
+fn sanitize_msg(s: &str) -> String {
+    s.chars().map(|c| if c == '|' || c == '\n' { ' ' } else { c }).collect()
+}
+
+/// Resolve `(import "path.lrp")` top-level forms: each referenced
+/// file's forms are spliced in place of the import form, resolved
+/// relative to the importing file. Each canonical path loads once;
+/// cycles and missing files fail with an `ERR|...|import|...` line.
+pub fn resolve_imports(ctx: &mut Ctx, main_path: &str, forms: Vec<SexpId>) -> Result<Vec<SexpId>, String> {
+    fn canon(p: &std::path::Path) -> std::path::PathBuf {
+        std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    }
+    fn go(
+        ctx: &mut Ctx,
+        dir: &std::path::Path,
+        forms: Vec<SexpId>,
+        stack: &mut Vec<std::path::PathBuf>,
+        loaded: &mut std::collections::HashSet<std::path::PathBuf>,
+    ) -> Result<Vec<SexpId>, String> {
+        let mut out: Vec<SexpId> = Vec::with_capacity(forms.len());
+        for f in forms {
+            let is_import = ctx.head_sym(f).map_or(false, |s| ctx.sym_name(s) == "import");
+            if !is_import {
+                out.push(f);
+                continue;
+            }
+            let span = ctx.span(f);
+            let es: Vec<SexpId> = ctx.elems(f);
+            let target = match (es.len(), es.get(1)) {
+                (2, Some(t)) => match ctx.kind(*t) {
+                    SexpKind::Str(s) => ctx.sym_name(*s).to_string(),
+                    _ => return Err(format!("ERR|E104|{}|import|import needs a string path", ctx.loc(span))),
+                },
+                _ => return Err(format!("ERR|E104|{}|import|import needs one string path", ctx.loc(span))),
+            };
+            let joined = dir.join(&target);
+            let path = canon(&joined);
+            if stack.contains(&path) {
+                return Err(format!("ERR|E000|{}|import|circular import of {}", ctx.loc(span), target));
+            }
+            if loaded.contains(&path) {
+                continue;
+            }
+            let src = match std::fs::read_to_string(&joined) {
+                Ok(s) => s,
+                Err(e) => return Err(format!("ERR|E000|{}|import|cannot read {}: {}", ctx.loc(span), target, sanitize_msg(&e.to_string()))),
+            };
+            let sub = match sexpr::parse_file(ctx, &joined.to_string_lossy(), &src) {
+                Ok(f) => f,
+                Err(e) => return Err(e.line(ctx)),
+            };
+            stack.push(path.clone());
+            let subdir = joined.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."));
+            let resolved = go(ctx, &subdir, sub, stack, loaded)?;
+            stack.pop();
+            loaded.insert(path);
+            out.extend(resolved);
+        }
+        Ok(out)
+    }
+    let main_canon = canon(std::path::Path::new(main_path));
+    let dir = std::path::Path::new(main_path).parent().map(|p| p.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."));
+    let mut stack = vec![main_canon.clone()];
+    let mut loaded = std::collections::HashSet::new();
+    loaded.insert(main_canon);
+    go(ctx, &dir, forms, &mut stack, &mut loaded)
+}

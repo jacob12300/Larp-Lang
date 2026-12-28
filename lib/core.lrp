@@ -1,0 +1,213 @@
+;; lib/core.lrp — tiny shared contracts + byte helpers (M6).
+;; Stage-1 rules: explicit ~mut capabilities, zero hidden allocs
+;; (slice headers aside), no ambient globals. All fallible ops
+;; return (T | Err); EOF/invalid/full are values, never traps.
+;; The only trapping ops reachable here are slice bounds checks
+;; the contracts preclude (positions validated before access).
+
+(type Err (code u32))
+(type Reader (data [u8]) (pos usize))
+(type Writer (data [u8]) (pos usize))
+(type Arena (buf [u8]) (off usize))
+
+;; Explicit capability tokens: possession of a value is the
+;; authority to pass it to the matching operations. The raw
+;; `sys` token doubles as the ~sys gate for syscall/& forms.
+(type Fs (cap u32))
+(type Net (cap u32))
+(type Clk (cap u32))
+(type Rng (cap u32))
+(type Sys (cap u32))
+
+;; Err codes: 1 Eof, 2 Invalid, 3 Full, 4 IoErr, 5 OutOfBounds,
+;; 6 Stale. Ok is the (ok v) sum constructor, not a code.
+(fn err-eof [] Err (Err 1))
+(fn err-invalid [] Err (Err 2))
+(fn err-full [] Err (Err 3))
+(fn err-io [] Err (Err 4))
+(fn err-oob [] Err (Err 5))
+(fn err-stale [] Err (Err 6))
+(fn err-code [(e Err)] u32 (get e code))
+
+;; ---- Reader: cursor over a byte slice, clean EOF ----
+(fn rd-remaining [(r Reader)] usize (- (len (get r data)) (get r pos)))
+(fn rd-byte [(~r Reader)] (u8 | Err)
+  (if (< (get r pos) (len (get r data)))
+      (let [b ((get r data) (get r pos))]
+        (do (set (get r pos) (+ (get r pos) 1)) (ok b)))
+      (err (err-eof))))
+(fn rd-bytes [(~r Reader) (n usize)] ([u8] | Err)
+  (if (<= (+ (get r pos) n) (len (get r data)))
+      (let [s (subslice (get r data) (get r pos) n)]
+        (do (set (get r pos) (+ (get r pos) n)) (ok s)))
+      (err (err-eof))))
+(fn rd-skip [(~r Reader) (n usize)] (u32 | Err)
+  (if (<= (+ (get r pos) n) (len (get r data)))
+      (do (set (get r pos) (+ (get r pos) n)) (ok 0))
+      (err (err-eof))))
+(fn rd-seek [(~r Reader) (o usize)] (usize | Err)
+  (if (<= o (len (get r data)))
+      (do (set (get r pos) o) (ok o))
+      (err (err-oob))))
+(fn rd-u16le [(~r Reader)] (u16 | Err)
+  (if (<= (+ (get r pos) 2) (len (get r data)))
+      (let [d (get r data) p (get r pos)]
+        (do (set (get r pos) (+ p 2))
+            (ok (+ (as (d p) u16) (shl (as (d (+ p 1)) u16) 8)))))
+      (err (err-eof))))
+(fn rd-u16be [(~r Reader)] (u16 | Err)
+  (if (<= (+ (get r pos) 2) (len (get r data)))
+      (let [d (get r data) p (get r pos)]
+        (do (set (get r pos) (+ p 2))
+            (ok (+ (shl (as (d p) u16) 8) (as (d (+ p 1)) u16)))))
+      (err (err-eof))))
+(fn rd-u32le [(~r Reader)] (u32 | Err)
+  (if (<= (+ (get r pos) 4) (len (get r data)))
+      (let [d (get r data) p (get r pos)]
+        (do (set (get r pos) (+ p 4))
+            (ok (+ (as (d p) u32)
+                   (+ (shl (as (d (+ p 1)) u32) 8)
+                      (+ (shl (as (d (+ p 2)) u32) 16)
+                         (shl (as (d (+ p 3)) u32) 24)))))))
+      (err (err-eof))))
+(fn rd-u32be [(~r Reader)] (u32 | Err)
+  (if (<= (+ (get r pos) 4) (len (get r data)))
+      (let [d (get r data) p (get r pos)]
+        (do (set (get r pos) (+ p 4))
+            (ok (+ (shl (as (d p) u32) 24)
+                   (+ (shl (as (d (+ p 1)) u32) 16)
+                      (+ (shl (as (d (+ p 2)) u32) 8)
+                         (as (d (+ p 3)) u32)))))))
+      (err (err-eof))))
+
+;; ---- Writer: cursor over a byte slice, clean Full ----
+(fn wr-remaining [(w Writer)] usize (- (len (get w data)) (get w pos)))
+(fn wr-byte [(~w Writer) (b u8)] (usize | Err)
+  (if (< (get w pos) (len (get w data)))
+      (let [d (get w data)]
+        (do (set (d (get w pos)) b)
+            (set (get w pos) (+ (get w pos) 1))
+            (ok 1)))
+      (err (err-full))))
+(fn wr-bytes [(~w Writer) (s [u8])] (usize | Err)
+  (if (<= (+ (get w pos) (len s)) (len (get w data)))
+      (let [d (get w data) p (get w pos)]
+        (do (for i (len s) (set (d (+ p i)) (s i)))
+            (set (get w pos) (+ p (len s)))
+            (ok (len s))))
+      (err (err-full))))
+(fn wr-u16le [(~w Writer) (v u16)] (usize | Err)
+  (if (<= (+ (get w pos) 2) (len (get w data)))
+      (let [d (get w data) p (get w pos)]
+        (do (set (d p) (as v u8))
+            (set (d (+ p 1)) (as (lsr v 8) u8))
+            (set (get w pos) (+ p 2))
+            (ok 2)))
+      (err (err-full))))
+(fn wr-u16be [(~w Writer) (v u16)] (usize | Err)
+  (if (<= (+ (get w pos) 2) (len (get w data)))
+      (let [d (get w data) p (get w pos)]
+        (do (set (d p) (as (lsr v 8) u8))
+            (set (d (+ p 1)) (as v u8))
+            (set (get w pos) (+ p 2))
+            (ok 2)))
+      (err (err-full))))
+(fn wr-u32le [(~w Writer) (v u32)] (usize | Err)
+  (if (<= (+ (get w pos) 4) (len (get w data)))
+      (let [d (get w data) p (get w pos)]
+        (do (set (d p) (as v u8))
+            (set (d (+ p 1)) (as (lsr v 8) u8))
+            (set (d (+ p 2)) (as (lsr v 16) u8))
+            (set (d (+ p 3)) (as (lsr v 24) u8))
+            (set (get w pos) (+ p 4))
+            (ok 4)))
+      (err (err-full))))
+(fn wr-u32be [(~w Writer) (v u32)] (usize | Err)
+  (if (<= (+ (get w pos) 4) (len (get w data)))
+      (let [d (get w data) p (get w pos)]
+        (do (set (d p) (as (lsr v 24) u8))
+            (set (d (+ p 1)) (as (lsr v 16) u8))
+            (set (d (+ p 2)) (as (lsr v 8) u8))
+            (set (d (+ p 3)) (as v u8))
+            (set (get w pos) (+ p 4))
+            (ok 4)))
+      (err (err-full))))
+
+;; ---- Arena: slice-backed bump allocator, never grows ----
+(fn arena-new [(buf [u8])] Arena (Arena buf 0))
+(fn arena-alloc [(~a Arena) (n usize)] ([u8] | Err)
+  (if (<= (+ (get a off) n) (len (get a buf)))
+      (let [s (subslice (get a buf) (get a off) n)]
+        (do (set (get a off) (+ (get a off) n)) (ok s)))
+      (err (err-full))))
+(fn arena-used [(a Arena)] usize (get a off))
+(fn arena-left [(a Arena)] usize (- (len (get a buf)) (get a off)))
+
+;; ---- Small macros ----
+(meta when [c & body] `(if $c (do $@body) ()))
+(meta unless [c & body] `(if $c () (do $@body)))
+(meta with [(name expr) & body] `(let [$name $expr] $@body))
+(def core-cond-step (fn [cs]
+  (if (empty? cs) `()
+    (let [c (car cs)]
+      (if (eq? (car c) (car `(else)))
+        (car (cdr c))
+        `(if $(car c) $(car (cdr c)) $(core-cond-step (cdr cs))))))))
+(meta cond [& clauses] (core-cond-step clauses))
+
+;; ---- ASCII helpers (pure, total) ----
+(fn is-digit [(b u8)] bool (and (>= b 48) (<= b 57)))
+(fn is-alpha [(b u8)] bool (or (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122))))
+(fn is-space [(b u8)] bool (or (= b 32) (or (= b 9) (or (= b 10) (= b 13)))))
+(fn to-upper [(b u8)] u8 (if (and (>= b 97) (<= b 122)) (- b 32) b))
+(fn to-lower [(b u8)] u8 (if (and (>= b 65) (<= b 90)) (+ b 32) b))
+(fn hex-val [(b u8)] (i32 | Err)
+  (cond ((and (>= b 48) (<= b 57)) (ok (- (as b i32) 48)))
+        ((and (>= b 65) (<= b 70)) (ok (- (as b i32) 55)))
+        ((and (>= b 97) (<= b 102)) (ok (- (as b i32) 87)))
+        (else (err (err-invalid)))))
+
+;; ---- define-pool: generational-handle pool over SoA cells ----
+;; (define-pool Pool H Cell u32 64 pool-new pool-put pool-get pool-free)
+;; State: Pool{cap,next} value + (soa CAP Cell) cells, both threaded
+;; explicitly (rt.lrp idiom). Handles validate idx+gen+live, so a
+;; freed/reused slot reports err-stale on the old handle.
+(meta define-pool [pool handle cell elem cap new put get free]
+  `(do
+    (type $cell (v $elem) (g u32) (live u8))
+    (type $handle (idx usize) (gen u32) (dead u32))
+    (type $pool (cap usize) (next usize))
+    (fn $new [] $pool ($pool $cap 0))
+    (fn $put [(~p $pool) (~cells (soa $cap $cell)) (v $elem)] ($handle | Err)
+      (let [found (as -1 i64)]
+        (do (for k (as $cap u32)
+              (if (< found 0)
+                  (let [i0 (+ (get p next) (as k usize))
+                        idx (if (>= i0 (get p cap)) (- i0 (get p cap)) i0)]
+                    (if (= (get (cells (as idx u32)) live) 0)
+                        (do (set found (as idx i64)) 0)
+                        0))
+                  0))
+            (if (< found 0)
+                (err (err-full))
+                (let [idx (as found usize)]
+                  (do (set (get (cells (as idx u32)) v) v)
+                      (set (get (cells (as idx u32)) live) 1)
+                      (set (get p next) (if (>= (+ idx 1) (get p cap)) 0 (+ idx 1)))
+                      (ok ($handle idx (get (cells (as idx u32)) g) 0))))))))
+    (fn $get [(p $pool) (cells (soa $cap $cell)) (h $handle)] ($elem | Err)
+      (if (>= (get h idx) (get p cap))
+          (err (err-stale))
+          (let [iu (as (get h idx) u32)]
+            (if (and (= (get (cells iu) live) 1) (= (get (cells iu) g) (get h gen)))
+                (ok (get (cells iu) v))
+                (err (err-stale))))))
+    (fn $free [(p $pool) (~cells (soa $cap $cell)) (h $handle)] (u32 | Err)
+      (if (>= (get h idx) (get p cap))
+          (err (err-stale))
+          (let [iu (as (get h idx) u32)]
+            (if (and (= (get (cells iu) live) 1) (= (get (cells iu) g) (get h gen)))
+                (do (set (get (cells iu) live) 0)
+                    (set (get (cells iu) g) (+ (get (cells iu) g) 1))
+                    (ok 0))
+                (err (err-stale))))))))

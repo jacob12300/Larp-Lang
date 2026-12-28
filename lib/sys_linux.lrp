@@ -1,0 +1,64 @@
+;; lib/sys_linux.lrp — zero-libc Linux (x86-64 numbers; AArch64
+;; shares nr 0/1/3, differing only in open/clock/getrandom below
+;; where noted) syscall wrappers over the core contracts.
+;; Every wrapper takes the explicit ~sys capability and returns
+;; clean Err values on negative errno — never traps.
+(import "core.lrp")
+
+;; open(path, flags, mode): path is copied into a 64-byte NUL-
+;; terminated scratch (paths >= 64 bytes -> err-invalid).
+(fn sys-open [(~sys Sys) (path [u8]) (flags i64) (mode i64)] (i64 | Err)
+  (if (>= (len path) 64)
+      (err (err-invalid))
+      (let [buf [(as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8)]]
+        (do (for i (len path) (set (buf i) (path i)))
+            (let [r (syscall 2 (as (& buf) u64) (as flags u64) (as mode u64) 0 0 0)]
+              (if (< r 0) (err (err-io)) (ok r)))))))
+(fn sys-read [(~sys Sys) (fd i64) (buf [u8])] (i64 | Err)
+  (let [r (syscall 0 (as fd u64) (as (& (buf 0)) u64) (as (len buf) u64) 0 0 0)]
+    (if (< r 0) (err (err-io)) (ok r))))
+(fn sys-write [(~sys Sys) (fd i64) (buf [u8])] (i64 | Err)
+  (let [r (syscall 1 (as fd u64) (as (& (buf 0)) u64) (as (len buf) u64) 0 0 0)]
+    (if (< r 0) (err (err-io)) (ok r))))
+(fn sys-close [(~sys Sys) (fd i64)] (i64 | Err)
+  (let [r (syscall 3 (as fd u64) 0 0 0 0 0)]
+    (if (< r 0) (err (err-io)) (ok r))))
+(fn sys-stdout-write [(~sys Sys) (buf [u8])] (i64 | Err)
+  (sys-write ~sys 1 buf))
+;; clock_gettime(CLOCK_MONOTONIC=1): ms = sec*1000 + nsec/10^6.
+(fn sys-clock-ms [(~sys Sys)] (u64 | Err)
+  (let [ts [(as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8)]]
+    (let [r (syscall 228 1 (as (& ts) u64) 0 0 0 0)]
+      (if (< r 0)
+          (err (err-io))
+          (let [sec (+ (as (ts 0) u64)
+                       (+ (shl (as (ts 1) u64) 8)
+                          (+ (shl (as (ts 2) u64) 16)
+                             (+ (shl (as (ts 3) u64) 24)
+                                (+ (shl (as (ts 4) u64) 32)
+                                   (+ (shl (as (ts 5) u64) 40)
+                                      (+ (shl (as (ts 6) u64) 48)
+                                         (shl (as (ts 7) u64) 56))))))))
+                nsec (+ (as (ts 8) u64)
+                        (+ (shl (as (ts 9) u64) 8)
+                           (+ (shl (as (ts 10) u64) 16)
+                              (+ (shl (as (ts 11) u64) 24)
+                                 (+ (shl (as (ts 12) u64) 32)
+                                    (+ (shl (as (ts 13) u64) 40)
+                                       (+ (shl (as (ts 14) u64) 48)
+                                          (shl (as (ts 15) u64) 56))))))))]
+            (ok (+ (* sec 1000) (/ nsec 1000000))))))))
+;; getrandom(buf, 8, 0) — blocking draw of 8 bytes, LE-assembled.
+(fn sys-rand-u64 [(~sys Sys)] (u64 | Err)
+  (let [b [(as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8) (as 0 u8)]]
+    (let [r (syscall 318 (as (& b) u64) 8 0 0 0 0)]
+      (if (< r 0)
+          (err (err-io))
+          (ok (+ (as (b 0) u64)
+                 (+ (shl (as (b 1) u64) 8)
+                    (+ (shl (as (b 2) u64) 16)
+                       (+ (shl (as (b 3) u64) 24)
+                          (+ (shl (as (b 4) u64) 32)
+                             (+ (shl (as (b 5) u64) 40)
+                                (+ (shl (as (b 6) u64) 48)
+                                   (shl (as (b 7) u64) 56)))))))))))))

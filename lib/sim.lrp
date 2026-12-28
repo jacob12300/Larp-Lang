@@ -1,0 +1,44 @@
+;; lib/sim.lrp — deterministic simulation stand-ins with the
+;; same contracts as the real backends: SimClk/SimRng and an
+;; in-memory single-file FS feeding core Reader/Writer.
+;; Zero compiler changes, zero syscalls, fully reproducible.
+(import "core.lrp")
+
+(type SimClk (now-ms u64))
+(fn sim-clk-new [] SimClk (SimClk 0))
+(fn sim-clk-now [(c SimClk)] u64 (get c now-ms))
+(fn sim-clk-advance [(~c SimClk) (ms u64)] ()
+  (set (get c now-ms) (+ (get c now-ms) ms)))
+
+;; SplitMix64: u64 constants composed from i64-fitting halves
+;; (literals above i64::MAX would lex as floats).
+(fn sm64-gamma [] u64 (+ (shl (as 2654435769 u64) 32) (as 2135587861 u64)))
+(fn sm64-m1 [] u64 (+ (shl (as 3210233709 u64) 32) (as 484763065 u64)))
+(fn sm64-m2 [] u64 (+ (shl (as 2496678331 u64) 32) (as 321982955 u64)))
+(type SimRng (state u64))
+(fn sim-rng-new [(seed u64)] SimRng (SimRng seed))
+(fn sim-rng-next [(~r SimRng)] u64
+  (do (set (get r state) (+% (get r state) (sm64-gamma)))
+      (let [z0 (get r state)
+            z1 (*% (xor z0 (lsr z0 30)) (sm64-m1))
+            z2 (*% (xor z1 (lsr z1 27)) (sm64-m2))]
+        (xor z2 (lsr z2 31)))))
+(fn sim-rng-below [(~r SimRng) (n u64)] u64
+  (if (= n 0) 0 (/ (*% (sim-rng-next ~r) n) (as -1 u64))))
+
+;; In-memory FS: one virtual file in caller-owned storage.
+(type SimFs (data [u8]) (len usize))
+(fn sim-fs-new [(buf [u8])] SimFs (SimFs buf 0))
+(fn sim-fs-store [(~f SimFs) (x [u8])] (usize | Err)
+  (if (<= (len x) (len (get f data)))
+      (let [d (get f data)]
+        (do (for i (len x) (set (d i) (x i)))
+            (set (get f len) (len x))
+            (ok (len x))))
+      (err (err-full))))
+(fn sim-fs-bytes [(f SimFs)] [u8]
+  (subslice (get f data) 0 (get f len)))
+(fn sim-reader [(f SimFs)] Reader (Reader (sim-fs-bytes f) 0))
+(fn sim-writer [(~f SimFs)] Writer (Writer (get f data) 0))
+(fn sim-fs-commit [(~f SimFs) (w Writer)] ()
+  (set (get f len) (get w pos)))

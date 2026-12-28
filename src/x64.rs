@@ -274,6 +274,37 @@ fn mov_m_r_sz(e: &mut Enc, m: &Mem, s: u8, sz: u32) {
     }
     e.modrm(s, m);
 }
+/// `mov [m], 0` of `sz` bytes (1, 2, 4 or 8) via immediate store.
+fn mov_m_imm0(e: &mut Enc, m: &Mem, sz: u32) {
+    match sz {
+        8 => {
+            rex_rr(e, true, 0, m);
+            e.e1(0xC7);
+            e.modrm(0, m);
+            e.e4(0);
+        }
+        4 => {
+            rex_rr(e, false, 0, m);
+            e.e1(0xC7);
+            e.modrm(0, m);
+            e.e4(0);
+        }
+        2 => {
+            e.e1(0x66);
+            rex_rr(e, false, 0, m);
+            e.e1(0xC7);
+            e.modrm(0, m);
+            e.e1(0);
+            e.e1(0);
+        }
+        _ => {
+            rex_rr(e, false, 0, m);
+            e.e1(0xC6);
+            e.modrm(0, m);
+            e.e1(0);
+        }
+    }
+}
 fn lea(e: &mut Enc, d: u8, m: &Mem) {
     rex_rr(e, true, d, m);
     e.e1(0x8D);
@@ -875,6 +906,132 @@ fn home_size(ctx: &Ctx, ty: TypeId) -> u64 {
     }
 }
 
+/// Loads whose every use is a `FieldLd` in the same block, with no
+/// call, syscall, or store of any kind between the load and the
+/// last field read. Codegen may skip the aggregate copy entirely
+/// and read the fields straight from the slot's storage.
+pub fn transparent_loads(ir: &IrFn) -> crate::fxhash::FxHashMap<ValId, u32> {
+    use crate::fxhash::FxHashMap as Map;
+    let mut out: Map<ValId, u32> = Map::default();
+    for (bi, b) in ir.blocks.iter().enumerate() {
+        for (ii, ins) in b.ops.iter().enumerate() {
+            let (slot, r) = match (&ins.op, ins.res) {
+                (Op::Load(s), Some(r)) => (*s, r),
+                _ => continue,
+            };
+            // Collect uses of r.
+            let mut uses: Vec<(usize, usize)> = Vec::new();
+            let mut bad = false;
+            for (bj, bb) in ir.blocks.iter().enumerate() {
+                if bad { break; }
+                for (ij, x) in bb.ops.iter().enumerate() {
+                    match &x.op {
+                        Op::FieldLd { obj, .. } if *obj == r => uses.push((bj, ij)),
+                        _ => {
+                            let mut found = false;
+                            x.op.for_each_operand(&mut |v| { if v == r { found = true; } });
+                            if found { bad = true; break; }
+                        }
+                    }
+                }
+            }
+            if bad || uses.is_empty() {
+                continue;
+            }
+            if let Some(t) = &b.term {
+                match t {
+                    Term::Br { cond, .. } if *cond == r => continue,
+                    Term::Ret(v) if *v == r => continue,
+                    _ => {}
+                }
+            }
+            if !uses.iter().all(|&(bj, ij)| bj == bi && ij > ii) {
+                continue;
+            }
+            let last = uses.iter().map(|&(_, ij)| ij).max().unwrap();
+            let window_ok = b.ops[ii + 1..=last].iter().all(|x| {
+                !matches!(x.op, Op::Call { .. } | Op::Syscall { .. } | Op::Store(..) | Op::IndexSt { .. } | Op::FieldSt { .. } | Op::BitSt { .. })
+            });
+            if window_ok {
+                out.insert(r, slot);
+            }
+        }
+    }
+    out
+}
+
+/// Slice-typed `FieldLd` results that codegen may represent as a
+/// plain pointer to the field's inline 16-byte header (no alloc,
+/// no copy), the way `Fixed` fields already work. Requires: every
+/// use is an `IndexLd`/`IndexSt`/`Len` base in the defining block
+/// after the load, no `FieldSt` of the same field on the same
+/// object anywhere in the fn, and (for transparent-load objects)
+/// no store to the object's slot in between.
+pub fn slice_ptrvals(ctx: &Ctx, ir: &IrFn) -> crate::fxhash::FxHashSet<ValId> {
+    let transparent = transparent_loads(ir);
+    let mut out = crate::fxhash::FxHashSet::default();
+    for (bi, b) in ir.blocks.iter().enumerate() {
+        for (ii, ins) in b.ops.iter().enumerate() {
+            let (obj, field, r) = match (&ins.op, ins.res) {
+                (Op::FieldLd { obj, field }, Some(r)) => (*obj, *field, r),
+                _ => continue,
+            };
+            let rty = ir.vals.get(r.0 as usize).copied().unwrap_or(crate::NO_TYPE);
+            if !matches!(ctx.types.get(rty.0 as usize), Some(TypeInfo::Slice { .. })) {
+                continue;
+            }
+            // No FieldSt of this field on this object anywhere.
+            let mut bad = ir.blocks.iter().flat_map(|bb| &bb.ops).any(|x| {
+                matches!(&x.op, Op::FieldSt { obj: o2, field: f2, .. } if *o2 == obj && *f2 == field)
+            });
+            if bad {
+                continue;
+            }
+            // Every use must be an allowed base use in this block.
+            let mut uses: Vec<usize> = Vec::new();
+            for (bj, bb) in ir.blocks.iter().enumerate() {
+                if bad { break; }
+                for (ij, x) in bb.ops.iter().enumerate() {
+                    let allowed = match &x.op {
+                        Op::IndexLd { base, .. } => *base == r,
+                        Op::IndexSt { base, .. } => *base == r,
+                        Op::Len { base } => *base == r,
+                        _ => false,
+                    };
+                    if allowed {
+                        if bj != bi || ij <= ii { bad = true; break; }
+                        uses.push(ij);
+                    } else {
+                        let mut found = false;
+                        x.op.for_each_operand(&mut |v| { if v == r { found = true; } });
+                        if found { bad = true; break; }
+                    }
+                }
+            }
+            if bad || uses.is_empty() {
+                continue;
+            }
+            if let Some(t) = &b.term {
+                match t {
+                    Term::Br { cond, .. } if *cond == r => continue,
+                    Term::Ret(v) if *v == r => continue,
+                    _ => {}
+                }
+            }
+            // Transparent object: slot must not be stored to in window.
+            if let Some(slot) = transparent.get(&obj) {
+                let last = *uses.iter().max().unwrap();
+                let stored = b.ops[ii + 1..=last].iter().any(|x| matches!(&x.op, Op::Store(s2, _) if s2 == slot));
+                if stored {
+                    continue;
+                }
+            }
+            out.insert(r);
+        }
+    }
+    out
+}
+
 struct FnGen<'a> {
     ctx: &'a Ctx,
     enc: &'a mut Enc,
@@ -900,6 +1057,8 @@ struct FnGen<'a> {
     spills: u32,
     simd_loops: u32,
     frame_bytes: i32,
+    transparent: crate::fxhash::FxHashMap<ValId, u32>,
+    slice_ptrvals: crate::fxhash::FxHashSet<ValId>,
 }
 
 impl<'a> FnGen<'a> {
@@ -1160,11 +1319,48 @@ impl<'a> FnGen<'a> {
         self.enc.jcc(cc, &s);
     }
 
+    /// `[rbp+disp]` displacement when `var_ptr` would materialise
+    /// the home with a `lea` (direct stores then skip the lea).
+    fn var_home_disp(&self, v: usize) -> Option<i32> {
+        let ty = self.var_ty(v);
+        let inline_fixed = v < self.nslots
+            && matches!(self.ctx.types[ty.0 as usize], TypeInfo::Fixed { .. })
+            && !self.slot_is_mut(v);
+        if inline_fixed {
+            return Some(self.home(v));
+        }
+        if is_block_ty(self.ctx, ty) && !self.slot_is_mut(v) && !matches!(self.loc(v), Loc::Gpr(_)) {
+            return Some(self.home(v));
+        }
+        None
+    }
+
     /// Zero a memory home of `size` bytes at var `v`.
     fn zero_home(&mut self, v: usize) {
         let size = self.agg_size(v);
         if size == 0 {
             return;
+        }
+        if size <= 8 {
+            if let Some(d) = self.var_home_disp(v) {
+                let m0 = Mem::Off(RBP, d);
+                if size >= 8 {
+                    mov_m_imm0(self.enc, &m0, 8);
+                } else if size >= 4 {
+                    mov_m_imm0(self.enc, &m0, 4);
+                    if size > 4 {
+                        mov_m_imm0(self.enc, &Mem::Off(RBP, d + (size - 4) as i32), size - 4);
+                    }
+                } else if size == 3 {
+                    mov_m_imm0(self.enc, &m0, 2);
+                    mov_m_imm0(self.enc, &Mem::Off(RBP, d + 2), 1);
+                } else if size == 2 {
+                    mov_m_imm0(self.enc, &m0, 2);
+                } else {
+                    mov_m_imm0(self.enc, &m0, 1);
+                }
+                return;
+            }
         }
         self.var_ptr(v, S1);
         if size <= 64 {
@@ -1474,7 +1670,22 @@ impl<'a> FnGen<'a> {
                 _ => None,
             });
         }
-        VarClass { n_slots: self.nslots, n_params: self.nparams, float, mem, param_hints: hints }
+        // Vars defined by a FieldLd of a slice-typed field call the
+        // allocation stub during generation (fresh 16B header).
+        let mut def_allocs = vec![false; nvars];
+        for b in &self.ir.blocks {
+            for ins in &b.ops {
+                if let Op::FieldLd { .. } = ins.op {
+                    if let Some(r) = ins.res {
+                        let s = self.var_ty(self.nslots + r.0 as usize);
+                        if matches!(self.ctx.types[s.0 as usize], TypeInfo::Slice { .. }) {
+                            def_allocs[self.nslots + r.0 as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+        VarClass { n_slots: self.nslots, n_params: self.nparams, float, mem, def_allocs, param_hints: hints }
     }
 
     /// Bytes needed in the outgoing area for calls in this body.
@@ -1874,6 +2085,7 @@ impl<'a> FnGen<'a> {
 impl<'a> FnGen<'a> {
     fn gen_ins(&mut self, ins: &Ins) {
         match &ins.op {
+            Op::Syscall { nr, args } => self.gen_syscall(*nr, args, ins.res),
             Op::Trap => {
                 let s = self.tsym("overflow");
                 self.enc.jmp(&s);
@@ -1955,22 +2167,24 @@ impl<'a> FnGen<'a> {
             }
             Op::Load(slot) => {
                 if let Some(r) = ins.res {
-                    let sv = self.slot_var(*slot);
-                    let rv = self.val_var(r);
-                    let ty = self.var_ty(rv);
-                    if is_block_ty(self.ctx, ty) {
-                        self.copy_agg_vars(sv, rv);
-                    } else if matches!(self.ctx.types[ty.0 as usize], TypeInfo::Fixed { .. }) {
-                        // Ptrval result: address of the inline array (or the
-                        // caller's block for Mut params).
-                        self.var_ptr(sv, S1);
-                        self.store_gpr(rv, S1);
-                    } else if scalar_of(self.ctx, ty).map_or(false, |s| s.float) {
-                        self.load_xmm(sv, 14);
-                        self.store_xmm(rv, 14);
-                    } else {
-                        self.load_gpr(sv, S1);
-                        self.store_gpr(rv, S1);
+                    if !self.transparent.contains_key(&r) {
+                        let sv = self.slot_var(*slot);
+                        let rv = self.val_var(r);
+                        let ty = self.var_ty(rv);
+                        if is_block_ty(self.ctx, ty) {
+                            self.copy_agg_vars(sv, rv);
+                        } else if matches!(self.ctx.types[ty.0 as usize], TypeInfo::Fixed { .. }) {
+                            // Ptrval result: address of the inline array (or the
+                            // caller's block for Mut params).
+                            self.var_ptr(sv, S1);
+                            self.store_gpr(rv, S1);
+                        } else if scalar_of(self.ctx, ty).map_or(false, |s| s.float) {
+                            self.load_xmm(sv, 14);
+                            self.store_xmm(rv, 14);
+                        } else {
+                            self.load_gpr(sv, S1);
+                            self.store_gpr(rv, S1);
+                        }
                     }
                 }
             }
@@ -2102,7 +2316,7 @@ impl<'a> FnGen<'a> {
                     self.finish_gpr(r, d);
                 }
             }
-            Op::Slice { base, len } => self.gen_slice(*base, *len, ins.res),
+            Op::Slice { base, off, len } => self.gen_slice(*base, *off, *len, ins.res),
             Op::Alloc { ty, len } => self.gen_alloc(*ty, *len, ins.res),
             Op::Addr { place } => self.gen_addr(place, ins.res),
             Op::Call { target, args } => self.gen_call(*target, args, ins.res),
@@ -2613,7 +2827,10 @@ impl<'a> FnGen<'a> {
 impl<'a> FnGen<'a> {
     fn gen_field_ld(&mut self, obj: ValId, field: u32, res: Option<ValId>) {
         let r = res.unwrap();
-        let ov = self.val_var(obj);
+        let ov = match self.transparent.get(&obj) {
+            Some(s) => *s as usize,
+            None => self.val_var(obj),
+        };
         let rv = self.val_var(r);
         let oty = self.var_ty(ov);
         let st = struct_info(self.ctx, oty).unwrap().clone();
@@ -2627,6 +2844,35 @@ impl<'a> FnGen<'a> {
             }
             let size = type_size(self.ctx, f.ty) as u32;
             memcpy_regs(self.enc, S2, S1, size);
+        } else if matches!(self.ctx.types[f.ty.0 as usize], TypeInfo::Fixed { .. }) {
+            // Fixed-array field: the value is a pointer to the
+            // field's inline storage (no copy).
+            let off = (f.bit_off / 8) as i32;
+            if off != 0 {
+                lea(self.enc, S1, &Mem::Off(S1, off));
+            }
+            self.finish_gpr(r, S1);
+        } else if matches!(self.ctx.types[f.ty.0 as usize], TypeInfo::Slice { .. }) && self.slice_ptrvals.contains(&r) {
+            // Pointer to the field's inline header (no copy); the
+            // analysis in `slice_ptrvals` keeps this sound.
+            let off = (f.bit_off / 8) as i32;
+            if off != 0 {
+                lea(self.enc, S1, &Mem::Off(S1, off));
+            }
+            self.finish_gpr(r, S1);
+        } else if matches!(self.ctx.types[f.ty.0 as usize], TypeInfo::Slice { .. }) {
+            // Materialise a fresh 16B header copied from the field
+            // (the alloc call clobbers S1, so address the field after).
+            self.uses_alloc = true;
+            mov_r_imm32s(self.enc, if self.set.abi == Abi::Win64 { RCX } else { RDI }, 2);
+            self.enc.call("__larp_alloc");
+            self.var_ptr(ov, S1);
+            let off = (f.bit_off / 8) as i32;
+            if off != 0 {
+                lea(self.enc, S1, &Mem::Off(S1, off));
+            }
+            memcpy_regs(self.enc, RAX, S1, 16);
+            self.finish_gpr(r, RAX);
         } else {
             let si = scalar_of(self.ctx, f.ty).unwrap();
             if si.float {
@@ -2651,7 +2897,7 @@ impl<'a> FnGen<'a> {
         let st = struct_info(self.ctx, oty).unwrap().clone();
         let f = st.fields[field as usize].clone();
         self.var_ptr(rv, S1);
-        if is_block_ty(self.ctx, f.ty) {
+        if is_block_ty(self.ctx, f.ty) || matches!(self.ctx.types[f.ty.0 as usize], TypeInfo::Fixed { .. }) {
             let off = (f.bit_off / 8) as i32;
             self.var_ptr(vv, S2);
             if off != 0 {
@@ -2659,6 +2905,13 @@ impl<'a> FnGen<'a> {
             }
             let size = type_size(self.ctx, f.ty) as u32;
             memcpy_regs(self.enc, S1, S2, size);
+        } else if matches!(self.ctx.types[f.ty.0 as usize], TypeInfo::Slice { .. }) {
+            let off = (f.bit_off / 8) as i32;
+            if off != 0 {
+                lea(self.enc, S1, &Mem::Off(S1, off));
+            }
+            self.load_gpr(vv, S2);
+            memcpy_regs(self.enc, S1, S2, 16);
         } else {
             let si = scalar_of(self.ctx, f.ty).unwrap();
             if si.float {
@@ -2830,7 +3083,7 @@ impl<'a> FnGen<'a> {
         let mut vi = 0;
         for f in st.fields.iter().filter(|f| !f.pad) {
             let vv = self.val_var(vals[vi]);
-            if is_block_ty(self.ctx, f.ty) {
+            if is_block_ty(self.ctx, f.ty) || matches!(self.ctx.types[f.ty.0 as usize], TypeInfo::Fixed { .. }) {
                 self.var_ptr(rv, S1);
                 let off = (f.bit_off / 8) as i32;
                 if off != 0 {
@@ -2839,6 +3092,15 @@ impl<'a> FnGen<'a> {
                 self.var_ptr(vv, S2);
                 let size = type_size(self.ctx, f.ty) as u32;
                 memcpy_regs(self.enc, S1, S2, size);
+            } else if matches!(self.ctx.types[f.ty.0 as usize], TypeInfo::Slice { .. }) {
+                // Slice field: store the 16B {ptr, len} header inline.
+                self.var_ptr(rv, S1);
+                let off = (f.bit_off / 8) as i32;
+                if off != 0 {
+                    lea(self.enc, S1, &Mem::Off(S1, off));
+                }
+                self.load_gpr(vv, S2);
+                memcpy_regs(self.enc, S1, S2, 16);
             } else {
                 let si = scalar_of(self.ctx, f.ty).unwrap();
                 self.var_ptr(rv, S1);
@@ -2869,7 +3131,12 @@ impl<'a> FnGen<'a> {
         if let Some(pv) = payload {
             let vv = self.val_var(pv);
             let pty = self.var_ty(vv);
-            if is_block_ty(self.ctx, pty) {
+            if is_block_ty(self.ctx, pty)
+            || matches!(self.ctx.types[pty.0 as usize], TypeInfo::Slice { .. } | TypeInfo::Fixed { .. })
+        {
+            // Inline-copy payloads: struct/sum blocks plus Fixed
+            // arrays and slice headers (16 bytes) ride the same
+            // memcpy path — scalar_of() would panic on them.
                 self.var_ptr(vv, S2);
                 push_r(self.enc, RCX);
                 lea(self.enc, RCX, &Mem::Off(S1, tb));
@@ -2898,9 +3165,27 @@ impl<'a> FnGen<'a> {
             TypeInfo::Sum { tag_bits, .. } => tag_bytes(*tag_bits) as i32,
             _ => 1,
         };
-        self.var_ptr(sv, S1);
         let pty = self.var_ty(rv);
-        if is_block_ty(self.ctx, pty) {
+        if matches!(self.ctx.types[pty.0 as usize], TypeInfo::Slice { .. }) {
+            // Fresh header copy out of the sum (same treatment as a
+            // slice FieldLd): the payload header inside the sum
+            // temp must not be aliased by the result binding.
+            self.uses_alloc = true;
+            mov_r_imm32s(self.enc, if self.set.abi == Abi::Win64 { RCX } else { RDI }, 2);
+            self.enc.call("__larp_alloc");
+            self.var_ptr(sv, S1);
+            lea(self.enc, RCX, &Mem::Off(S1, tb));
+            memcpy_regs(self.enc, RAX, RCX, 16);
+            self.finish_gpr(r, RAX);
+            return;
+        }
+        self.var_ptr(sv, S1);
+        if is_block_ty(self.ctx, pty)
+            || matches!(self.ctx.types[pty.0 as usize], TypeInfo::Fixed { .. })
+        {
+            // Inline-copy payloads: struct/sum blocks plus Fixed
+            // arrays and slice headers (16 bytes) ride the same
+            // memcpy path — scalar_of() would panic on them.
             self.var_ptr(rv, S2);
             push_r(self.enc, RCX);
             lea(self.enc, RCX, &Mem::Off(S1, tb));
@@ -2997,6 +3282,15 @@ impl<'a> FnGen<'a> {
                 imul_imm(self.enc, S1, S1, esize_words as i32);
                 alu_r_imm32(self.enc, 0, S1, 2);
             }
+            TypeInfo::Fixed { .. } => {
+                // Raw literal buffer: ceil(len * esize_bytes / 8) words.
+                mov_r_m(self.enc, S1, &Mem::Off(RSP, 8));
+                if esize_words != 1 {
+                    imul_imm(self.enc, S1, S1, esize_words as i32);
+                }
+                alu_r_imm32(self.enc, 0, S1, 7);
+                shift_imm(self.enc, SHR, S1, 3);
+            }
             _ => {
                 mov_r_imm32s(self.enc, S1, 2);
             }
@@ -3018,6 +3312,7 @@ impl<'a> FnGen<'a> {
                 let sz = type_size(self.ctx, *elem);
                 (0, Vec::new(), (sz + 7) / 8)
             }
+            TypeInfo::Fixed { elem, .. } => (0, Vec::new(), type_size(self.ctx, *elem)),
             _ => (0, Vec::new(), 0),
         };
         self.alloc_total_words(ty, ncols, &cols, esize_words);
@@ -3058,6 +3353,9 @@ impl<'a> FnGen<'a> {
                 lea(self.enc, RCX, &Mem::Off(RAX, 16));
                 mov_m_r(self.enc, &Mem::Off(RAX, 8), RCX);
             }
+            TypeInfo::Fixed { .. } => {
+                // Raw literal buffer: no header words to initialise.
+            }
             _ => {
                 // Slice: {NULL, len}
                 mov_r_imm32z(self.enc, RCX, 0);
@@ -3070,11 +3368,17 @@ impl<'a> FnGen<'a> {
         self.finish_gpr(r, RAX);
     }
 
-    fn gen_slice(&mut self, base: ValId, len: ValId, res: Option<ValId>) {
+    fn gen_slice(&mut self, base: ValId, off: Option<ValId>, len: ValId, res: Option<ValId>) {
         let r = res.unwrap();
         self.uses_alloc = true;
         let bv = self.val_var(base);
         let bty = self.var_ty(bv);
+        // Spill `len` before computing the data pointer: the offset
+        // adjustment below clobbers RCX/RAX, either of which may
+        // hold the len operand in a register.
+        sub_rsp(self.enc, 16);
+        self.load_gpr(self.val_var(len), S2);
+        mov_m_r(self.enc, &Mem::Off(RSP, 8), S2);
         match &self.ctx.types[bty.0 as usize] {
             TypeInfo::Fixed { .. } => self.var_ptr(bv, S1),
             TypeInfo::Slice { .. } => {
@@ -3083,11 +3387,17 @@ impl<'a> FnGen<'a> {
             }
             _ => unreachable!("slice of non-array"),
         }
-        sub_rsp(self.enc, 16);
-        mov_m_r(self.enc, &Mem::Off(RSP, 0), S1); // data at [rsp] wait: keep ptr at +8
-        // layout: [rsp+8]=len, [rsp+0]=ptr — store ptr at 0, len at 8:
-        self.load_gpr(self.val_var(len), S1);
-        mov_m_r(self.enc, &Mem::Off(RSP, 8), S1);
+        if let Some(ov) = off {
+            let ety = match &self.ctx.types[bty.0 as usize] {
+                TypeInfo::Fixed { elem, .. } | TypeInfo::Slice { elem, .. } => *elem,
+                _ => unreachable!("slice of non-array"),
+            };
+            self.load_gpr(self.val_var(ov), RCX);
+            mov_r_imm32s(self.enc, RAX, type_size(self.ctx, ety).max(1) as i32);
+            imul_rr(self.enc, RCX, RAX);
+            alu_rr(self.enc, 0x01, S1, RCX);
+        }
+        mov_m_r(self.enc, &Mem::Off(RSP, 0), S1);
         mov_r_imm32s(self.enc, if self.set.abi == Abi::Win64 { RCX } else { RDI }, 2);
         self.enc.call("__larp_alloc");
         mov_r_m(self.enc, RCX, &Mem::Off(RSP, 0));
@@ -3096,6 +3406,41 @@ impl<'a> FnGen<'a> {
         mov_m_r(self.enc, &Mem::Off(RAX, 8), RCX);
         add_rsp(self.enc, 16);
         self.finish_gpr(r, RAX);
+    }
+
+    fn gen_syscall(&mut self, nr: ValId, args: &[ValId; 6], res: Option<ValId>) {
+        if self.set.abi == Abi::Win64 {
+            // No user-mode syscall convention on Windows: trap rather
+            // than silently invoke the wrong gates.
+            self.enc.e1(0x0F);
+            self.enc.e1(0x0B); // ud2
+            return;
+        }
+        // Stage all seven operands on the stack first: loading a
+        // target register could clobber a later operand's home.
+        sub_rsp(self.enc, 56);
+        self.load_gpr(self.val_var(nr), S1);
+        mov_m_r(self.enc, &Mem::Off(RSP, 0), S1);
+        for (k, a) in args.iter().enumerate() {
+            self.load_gpr(self.val_var(*a), S1);
+            mov_m_r(self.enc, &Mem::Off(RSP, (8 * (k + 1)) as i32), S1);
+        }
+        // SysV syscall: rax=nr, rdi/rsi/rdx/r10/r8/r9=args; the
+        // instruction itself clobbers rcx and r11 (both in the
+        // caller-saved set regalloc already avoids across the point).
+        mov_r_m(self.enc, RAX, &Mem::Off(RSP, 0));
+        mov_r_m(self.enc, RDI, &Mem::Off(RSP, 8));
+        mov_r_m(self.enc, RSI, &Mem::Off(RSP, 16));
+        mov_r_m(self.enc, RDX, &Mem::Off(RSP, 24));
+        mov_r_m(self.enc, R10, &Mem::Off(RSP, 32));
+        mov_r_m(self.enc, R8, &Mem::Off(RSP, 40));
+        mov_r_m(self.enc, R9, &Mem::Off(RSP, 48));
+        self.enc.e1(0x0F);
+        self.enc.e1(0x05); // syscall
+        add_rsp(self.enc, 56);
+        if let Some(r) = res {
+            self.finish_gpr(r, RAX);
+        }
     }
 
     fn gen_call(&mut self, target: u32, args: &[ValId], res: Option<ValId>) {
@@ -3963,6 +4308,8 @@ fn encode_one_x64(ctx: &Ctx, module: &Module, i: usize, e: &FnInfo, enc: &mut En
             spills: 0,
             simd_loops: 0,
             frame_bytes: 0,
+            transparent: transparent_loads(ir),
+            slice_ptrvals: slice_ptrvals(ctx, ir),
         };
         g.gen();
         (g.spills, g.simd_loops, g.frame_bytes, g.uses_alloc)

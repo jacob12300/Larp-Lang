@@ -993,7 +993,28 @@ fn expand_all(ctx: &mut Ctx, exprs: &[SexpId], env: EnvId) -> LResult<Vec<SexpId
                     }
                 }
             }
-            out.push(expand_rec(ctx, *e, env, 0, false)?);
+            let expanded = expand_rec(ctx, *e, env, 0, false)?;
+            // A top-level macro may expand to `(do forms...)` to emit
+            // several declarations (e.g. define-pool): when every
+            // element is a declaration form, splice them in place.
+            // A `(do ...)` of ordinary expressions keeps sequencing
+            // semantics (Stage-0 `with`-style macros rely on it).
+            // Nested `do`s in fn bodies are untouched.
+            let is_decl = |ctx: &Ctx, f: SexpId| {
+                ctx.head_sym(f).map_or(false, |s| {
+                    matches!(ctx.sym_name(s), "type" | "fn" | "const" | "ext" | "check")
+                })
+            };
+            if ctx.head_sym(expanded).map_or(false, |s| ctx.sym_name(s) == "do") {
+                let subs: Vec<SexpId> = ctx.elems(expanded).into_iter().skip(1).collect();
+                if !subs.is_empty() && subs.iter().all(|&s| is_decl(ctx, s)) {
+                    out.extend(subs);
+                } else {
+                    out.push(expanded);
+                }
+            } else {
+                out.push(expanded);
+            }
         }
     }
     Ok(out)

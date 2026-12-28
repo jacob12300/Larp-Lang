@@ -9,6 +9,7 @@ fn fail(msg: String) -> ! {
 fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c == '|' || c == '\n' { ' ' } else { c }).collect()
 }
+
 fn usage() -> ! {
     fail("ERR|E000|-:0:0|usage|usage: larp parse|fmt|expand|eval|check|emit-c|build|run|spec|xray|ctx|patch [flags] file".to_string());
 }
@@ -167,6 +168,10 @@ fn main() {
     let forms = match sexpr::parse_file(&mut ctx, &path, &src) {
         Ok(f) => f,
         Err(e) => fail(e.line(&ctx)),
+    };
+    let forms = match larp::resolve_imports(&mut ctx, &path, forms) {
+        Ok(f) => f,
+        Err(e) => fail(e),
     };
     let parse_dur = t_parse.elapsed();
     match cmd.as_str() {

@@ -20,7 +20,7 @@
 //!   modulo 2^bits). Trapping `x*2^k` is *not* rewritten to `shl`
 //!   because `shl` cannot trap on overflow.
 
-use crate::check::{scalar_of, Module};
+use crate::check::{scalar_of, Module, TypeInfo};
 use crate::ir::{AluOp, CmpOp, Ins, IrFn, Mode, Op, Term, ValId, NO_VAL};
 use crate::{Ctx, TypeId};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -90,6 +90,7 @@ fn fn_checksum(f: &IrFn) -> u64 {
             Op::Bswap { .. } => 26,
             Op::Fence => 27,
             Op::Trap => 28,
+            Op::Syscall { .. } => 29,
         }
     }
     let mut h: u64 = 0xcbf1_9e48_4c22_3251;
@@ -119,9 +120,9 @@ pub fn optimize_fn(ctx: &Ctx, f: &mut IrFn) {
         crate::ir::fold(ctx, f);
         simplify(ctx, f);
         copy_propagate(f);
-        gvn(f, &dominfo);
+        gvn(ctx, f, &dominfo);
         copy_propagate(f);
-        forward_stores(f);
+        forward_stores(ctx, f);
         copy_propagate(f);
         licm(ctx, f, &dominfo);
         dce(f);
@@ -247,9 +248,18 @@ fn remap_op(op: &mut Op, map: &[ValId]) {
                 *p = r(*p);
             }
         }
-        Op::Slice { base, len } => {
+        Op::Slice { base, off, len } => {
             *base = r(*base);
+            if let Some(o) = off {
+                *o = r(*o);
+            }
             *len = r(*len);
+        }
+        Op::Syscall { nr, args } => {
+            *nr = r(*nr);
+            for a in args.iter_mut() {
+                *a = r(*a);
+            }
         }
         Op::Alloc { len, .. } => *len = r(*len),
         Op::Addr { place } => match place {
@@ -658,7 +668,11 @@ fn key_of(op: &Op, ty: TypeId) -> Option<GvnKey> {
     Some((ty, k))
 }
 
-fn gvn(f: &mut IrFn, dominfo: &Option<DomInfo>) {
+fn is_buffer_ty(ctx: &Ctx, ty: TypeId) -> bool {
+    matches!(ctx.types.get(ty.0 as usize), Some(TypeInfo::Slice { .. }) | Some(TypeInfo::Fixed { .. }))
+}
+
+fn gvn(ctx: &Ctx, f: &mut IrFn, dominfo: &Option<DomInfo>) {
     let Some(dominfo) = dominfo else { return };
     let children = &dominfo.children;
     let n = f.blocks.len();
@@ -699,7 +713,15 @@ fn gvn(f: &mut IrFn, dominfo: &Option<DomInfo>) {
                         Op::Store(s, _) => {
                             load_cache.remove(s);
                         }
-                        Op::IndexSt { .. } | Op::Alloc { .. } | Op::Trap => idx_cache.clear(),
+                        Op::IndexSt { .. } | Op::FieldSt { .. } | Op::BitSt { .. } => {
+                            // Stores through a pointer base may alias a
+                            // Fixed/struct slot's storage (the base is
+                            // often `Load(slot)` itself): forwarded slot
+                            // loads go stale exactly like index loads.
+                            idx_cache.clear();
+                            load_cache.clear();
+                        }
+                        Op::Alloc { .. } | Op::Trap | Op::Syscall { .. } => idx_cache.clear(),
                         Op::Call { .. } | Op::Addr { .. } => {
                             idx_cache.clear();
                             load_cache.clear();
@@ -720,7 +742,7 @@ fn gvn(f: &mut IrFn, dominfo: &Option<DomInfo>) {
                             idx_cache.insert(key, r);
                         } else if let Op::Load(s) = &ins.op {
                             let s = *s;
-                            if f.slots.get(s as usize).map_or(false, |sl| sl.mode != Mode::Mut) {
+                            if f.slots.get(s as usize).map_or(false, |sl| sl.mode != Mode::Mut && !is_buffer_ty(ctx, sl.ty)) {
                                 if let Some(prev) = load_cache.get(&s) {
                                     let prev = *prev;
                                     ins.op = Op::Copy(prev);
@@ -779,7 +801,7 @@ fn gvn(f: &mut IrFn, dominfo: &Option<DomInfo>) {
 // Store -> load forwarding (intra-block)
 // ---------------------------------------------------------------------------
 
-fn forward_stores(f: &mut IrFn) {
+fn forward_stores(ctx: &Ctx, f: &mut IrFn) {
     for b in f.blocks.iter_mut() {
         let mut last: FxHashMap<u32, ValId> = FxHashMap::default();
         for ins in b.ops.iter_mut() {
@@ -789,13 +811,13 @@ fn forward_stores(f: &mut IrFn) {
                 }
                 Op::Load(s) => {
                     let s = *s;
-                    if f.slots.get(s as usize).map_or(false, |sl| sl.mode != Mode::Mut) {
+                    if f.slots.get(s as usize).map_or(false, |sl| sl.mode != Mode::Mut && !is_buffer_ty(ctx, sl.ty)) {
                         if let Some(v) = last.get(&s).copied() {
                             ins.op = Op::Copy(v);
                         }
                     }
                 }
-                Op::Call { .. } | Op::Addr { .. } => last.clear(),
+                Op::Call { .. } | Op::Addr { .. } | Op::IndexSt { .. } | Op::FieldSt { .. } | Op::BitSt { .. } => last.clear(),
                 _ => {}
             }
         }
@@ -880,6 +902,17 @@ fn hoist_loop(f: &mut IrFn, _header: usize, members: &FxHashSet<usize>, preheade
     // Slots never stored in the loop (and not address-escaped in the loop).
     let mut stored_slots: FxHashSet<u32> = FxHashSet::default();
     let mut escaped_slots: FxHashSet<u32> = FxHashSet::default();
+    // Values defined by `Load(s)` anywhere in the fn: an indexed or
+    // field store through such a base writes s's storage through
+    // the alias, so s is not loop-invariant either.
+    let mut load_def_slot: FxHashMap<ValId, u32> = FxHashMap::default();
+    for b in 0..f.blocks.len() {
+        for ins in &f.blocks[b].ops {
+            if let (Some(r), Op::Load(s)) = (ins.res, &ins.op) {
+                load_def_slot.insert(r, *s);
+            }
+        }
+    }
     for b in members {
         for ins in &f.blocks[*b].ops {
             match &ins.op {
@@ -888,6 +921,16 @@ fn hoist_loop(f: &mut IrFn, _header: usize, members: &FxHashSet<usize>, preheade
                 }
                 Op::Addr { place: crate::ir::AddrPlace::Slot(s) } => {
                     escaped_slots.insert(*s);
+                }
+                Op::IndexSt { base, .. } | Op::FieldSt { obj: base, .. } | Op::BitSt { obj: base, .. } => {
+                    if let Some(s) = load_def_slot.get(base) {
+                        stored_slots.insert(*s);
+                    }
+                }
+                Op::Addr { place: crate::ir::AddrPlace::Index { base, .. } } => {
+                    if let Some(s) = load_def_slot.get(base) {
+                        escaped_slots.insert(*s);
+                    }
                 }
                 _ => {}
             }
@@ -1078,9 +1121,18 @@ fn remap_op_inline(op: &mut Op, val_map: &[ValId], slot_map: &[u32]) {
             }
         }
         Op::Untag { sum } | Op::Payload { sum, .. } | Op::Len { base: sum } => *sum = rv(*sum),
-        Op::Slice { base, len } => {
+        Op::Slice { base, off, len } => {
             *base = rv(*base);
+            if let Some(o) = off {
+                *o = rv(*o);
+            }
             *len = rv(*len);
+        }
+        Op::Syscall { nr, args } => {
+            *nr = rv(*nr);
+            for a in args.iter_mut() {
+                *a = rv(*a);
+            }
         }
         Op::Alloc { len, .. } => *len = rv(*len),
         Op::Addr { place } => match place {

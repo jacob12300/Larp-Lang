@@ -147,6 +147,11 @@ pub struct VarClass {
     pub float: Vec<bool>,
     /// len = n_slots + n_vals; true for memory-home vars.
     pub mem: Vec<bool>,
+    /// len = n_slots + n_vals; true when this var is defined by an
+    /// instruction that calls the allocation stub (a FieldLd of a
+    /// slice-typed field materialises a fresh header), so values
+    /// live across it must avoid caller-saved GPRs like Alloc/Slice.
+    pub def_allocs: Vec<bool>,
     /// Preferred physical register per param slot (ABI locations).
     pub param_hints: Vec<Option<Hint>>,
 }
@@ -298,12 +303,23 @@ fn allocate_inner(f: &IrFn, vc: &VarClass, set: &RegSet) -> AllocOut {
         let w = 1u64 << (3 * depths[*b].min(10));
         for ins in &f.blocks[*b].ops {
             ins_point[*b].push(p);
-            if matches!(ins.op, Op::Call { .. }) {
+            if matches!(ins.op, Op::Call { .. } | Op::Syscall { .. }) {
+                // A syscall clobbers caller-saved registers exactly
+                // like a call (plus rcx/r11 on x86-64, both already
+                // caller-saved), so it is a full call point.
                 call_points.push(p);
             }
             if matches!(ins.op, Op::Alloc { .. } | Op::Slice { .. }) {
                 // Slice also calls the allocation stub (16-byte header).
                 alloc_points.push(p);
+            }
+            if let Op::FieldLd { .. } = ins.op {
+                if let Some(r) = ins.res {
+                    let vi = vc.n_slots as usize + r.0 as usize;
+                    if vc.def_allocs.get(vi).copied().unwrap_or(false) {
+                        alloc_points.push(p);
+                    }
+                }
             }
             pt_weight.push(w);
             pt_weight.push(w);

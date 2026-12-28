@@ -292,6 +292,7 @@ fn type_bits(ctx: &Ctx, ty: TypeId, span: SpanId) -> LResult<u64> {
         TypeInfo::Scalar(s) => Ok(s.bits as u64),
         TypeInfo::Struct(s) => Ok(s.size * 8),
         TypeInfo::Fixed { len, elem } => Ok(len * type_bits(ctx, *elem, span)?),
+        TypeInfo::Slice { .. } => Ok(128),
         _ => Err(err("E017", span, "shape", format!("{} cannot be a struct field", ty_name(ctx, ty)))),
     }
 }
@@ -330,6 +331,9 @@ pub fn bool_ty(ctx: &mut Ctx) -> TypeId {
     scalar_ty(ctx, ScalarInfo::int(1, false))
 }
 pub fn usize_ty(ctx: &mut Ctx) -> TypeId {
+    scalar_ty(ctx, ScalarInfo::int(64, false))
+}
+pub fn u64_ty(ctx: &mut Ctx) -> TypeId {
     scalar_ty(ctx, ScalarInfo::int(64, false))
 }
 pub fn i64_ty(ctx: &mut Ctx) -> TypeId {
@@ -1370,14 +1374,11 @@ impl<'a> FnCheck<'a> {
                 }
             }
             TypeInfo::Fixed { len, elem } => {
-                let slot = self.tmp_slot(ty);
-                for i in 0..len {
-                    let zv = self.zero_val(elem, span)?;
-                    let base = self.load_slot(slot, ty);
-                    let idx = self.usize_const(i);
-                    self.stmt_op(Op::IndexSt { base, idx, len: None, val: zv });
+                let mut vals = Vec::new();
+                for _ in 0..len {
+                    vals.push(self.zero_val(elem, span)?);
                 }
-                Ok(self.load_slot(slot, ty))
+                Ok(self.fixed_from_vals(ty, vals))
             }
             TypeInfo::Slice { .. } | TypeInfo::Soa { .. } | TypeInfo::Aos { .. } => {
                 let lz = self.usize_const(0);
@@ -1387,6 +1388,19 @@ impl<'a> FnCheck<'a> {
     }
     fn load_slot(&mut self, slot: u32, ty: TypeId) -> SVal {
         self.val(Op::Load(slot), ty)
+    }
+
+    /// Materialise a fixed-array literal into fresh heap storage
+    /// (not a stack slot) so slices over it stay valid when the
+    /// value escapes the current frame.
+    fn fixed_from_vals(&mut self, ty: TypeId, vals: Vec<SVal>) -> SVal {
+        let lv = self.usize_const(vals.len() as u64);
+        let base = self.val(Op::Alloc { ty, len: lv }, ty);
+        for (i, v) in vals.into_iter().enumerate() {
+            let idx = self.usize_const(i as u64);
+            self.stmt_op(Op::IndexSt { base, idx, len: None, val: v });
+        }
+        base
     }
 
     // -- locals / scopes / linear state --
@@ -1867,14 +1881,11 @@ impl<'a> FnCheck<'a> {
                     _ => return Err(err("E017", span, "shape", "array const needs fixed type".to_string())),
                 };
                 let _ = len;
-                let slot = self.tmp_slot(ty);
-                for (i, cv) in vals.iter().enumerate() {
-                    let ev = self.const_to_val(cv, elem, span)?;
-                    let base = self.load_slot(slot, ty);
-                    let idx = self.usize_const(i as u64);
-                    self.stmt_op(Op::IndexSt { base, idx, len: None, val: ev });
+                let mut vs = Vec::new();
+                for cv in vals.iter() {
+                    vs.push(self.const_to_val(cv, elem, span)?);
                 }
-                Ok(self.load_slot(slot, ty))
+                Ok(self.fixed_from_vals(ty, vs))
             }
         }
     }
@@ -2125,7 +2136,7 @@ impl<'a> FnCheck<'a> {
             // Two-step dispatch: &str -> Copy tag (borrow ends), then
             // &mut self calls. The name String is materialised only
             // for the sub-dispatchers that take &str.
-            enum Head { If, Do, Let, Def, Set, Defer, Fence, Return, For, MatchKw, As, Get, Len, Slice, Asm, Comptime, Meta, FnKw, Check, SumCtor, SoaAos, Logic, Not, Binop, Cmp, Other }
+            enum Head { If, Do, Let, Def, Set, Defer, Fence, Return, For, MatchKw, As, Get, Len, Slice, Subslice, Asm, Syscall, Addr, Comptime, Meta, FnKw, Check, SumCtor, SoaAos, Logic, Not, Binop, Cmp, Other }
             let head = match self.ctx.sym_name(hs) {
                 "if" => Head::If,
                 "do" => Head::Do,
@@ -2141,7 +2152,10 @@ impl<'a> FnCheck<'a> {
                 "get" => Head::Get,
                 "len" => Head::Len,
                 "slice" => Head::Slice,
+                "subslice" => Head::Subslice,
                 "asm" => Head::Asm,
+                "syscall" => Head::Syscall,
+                "&" => Head::Addr,
                 "comptime" => Head::Comptime,
                 "meta" => Head::Meta,
                 "fn" => Head::FnKw,
@@ -2206,12 +2220,27 @@ impl<'a> FnCheck<'a> {
                 Head::Get => return self.get_expr(es, span),
                 Head::Len => return self.len_expr(es, span),
                 Head::Slice => return self.slice_expr(es, span),
+                Head::Subslice => return self.subslice_expr(es, span),
                 Head::Asm => {
                     if !self.has_sys {
                         return Err(err("E006", span, "raw-without-sys", "asm requires a ~sys parameter in scope".to_string()));
                     }
                     let ut = unit_ty();
                     return Ok((self.zero_val(ut, span)?, ut));
+                }
+                Head::Syscall => return self.syscall_expr(es, span),
+                Head::Addr => {
+                    if !self.has_sys {
+                        return Err(err("E006", span, "raw-without-sys", "& requires a ~sys parameter in scope".to_string()));
+                    }
+                    if es.len() != 2 {
+                        return Err(err("E012", span, "arity", "& needs one place".to_string()));
+                    }
+                    let place = self.resolve_place(es[1], span)?;
+                    self.place_addr_check(&place, span)?;
+                    let pty = scalar_ty(self.ctx, ScalarInfo { bits: 64, signed: false, float: false, wire: None, ptr: true });
+                    let v = self.addr_of_place(&place, span)?;
+                    return Ok((v, pty));
                 }
                 Head::Comptime => return Err(err("E104", span, "bad-form", "comptime reflection is a Stage-0 facility".to_string())),
                 Head::Meta => return Err(err("E104", span, "bad-form", "meta inside Stage-1 body".to_string())),
@@ -2306,15 +2335,12 @@ impl<'a> FnCheck<'a> {
                 found
             }
         };
-        let slot = self.tmp_slot(fty);
-        for (i, e) in es.iter().enumerate() {
+        let mut vals = Vec::new();
+        for e in es.iter() {
             let (v, t) = self.expr(*e, Some(elem))?;
-            let v = self.unify(elem, v, t, *e)?;
-            let base = self.load_slot(slot, fty);
-            let idx = self.usize_const(i as u64);
-            self.stmt_op(Op::IndexSt { base, idx, len: None, val: v });
+            vals.push(self.unify(elem, v, t, *e)?);
         }
-        Ok((self.load_slot(slot, fty), fty))
+        Ok((self.fixed_from_vals(fty, vals), fty))
     }
     fn const_index(&mut self, ci: &ConstInfo, idx_form: SexpId, span: SpanId) -> LResult<(SVal, TypeId)> {
         let (len, elem) = match self.ctx.types[ci.ty.0 as usize].clone() {
@@ -2428,7 +2454,50 @@ impl<'a> FnCheck<'a> {
                 }
             }
         };
-        Ok((self.val(Op::Slice { base: bv, len: lv }, sty), sty))
+        Ok((self.val(Op::Slice { base: bv, off: None, len: lv }, sty), sty))
+    }
+    fn subslice_expr(&mut self, es: &[SexpId], span: SpanId) -> LResult<(SVal, TypeId)> {
+        if es.len() != 4 {
+            return Err(err("E012", span, "arity", "subslice needs array, start, length".to_string()));
+        }
+        let (bv, bt) = self.expr(es[1], None)?;
+        if !matches!(self.ctx.types[bt.0 as usize], TypeInfo::Fixed { .. } | TypeInfo::Slice { .. }) {
+            return Err(err("E017", span, "shape", "subslice source must be a fixed array or slice".to_string()));
+        }
+        let elem = elem_of(self.ctx, bt, span)?;
+        let sty = slice_ty(self.ctx, elem);
+        let uty = usize_ty(self.ctx);
+        let (sv0, st) = self.expr(es[2], Some(uty))?;
+        if !scalar_of(self.ctx, st).map_or(false, |s| !s.float) {
+            return Err(err("E015", span, "type", "subslice start must be an integer".to_string()));
+        }
+        let sv = self.cast(sv0, uty);
+        let (lv0, lt) = self.expr(es[3], Some(uty))?;
+        if !scalar_of(self.ctx, lt).map_or(false, |s| !s.float) {
+            return Err(err("E015", span, "type", "subslice length must be an integer".to_string()));
+        }
+        let lv = self.cast(lv0, uty);
+        Ok((self.val(Op::Slice { base: bv, off: Some(sv), len: lv }, sty), sty))
+    }
+    fn syscall_expr(&mut self, es: &[SexpId], span: SpanId) -> LResult<(SVal, TypeId)> {
+        if !self.has_sys {
+            return Err(err("E006", span, "raw-without-sys", "syscall requires a ~sys parameter in scope".to_string()));
+        }
+        if es.len() != 8 {
+            return Err(err("E012", span, "arity", "syscall needs number and six arguments".to_string()));
+        }
+        let uty = u64_ty(self.ctx);
+        let mut vals: Vec<SVal> = Vec::with_capacity(7);
+        for &a in &es[1..] {
+            let (v, t) = self.expr(a, Some(uty))?;
+            if !scalar_of(self.ctx, t).map_or(false, |s| !s.float) {
+                return Err(err("E015", span, "type", "syscall arguments must be integers".to_string()));
+            }
+            vals.push(self.cast(v, uty));
+        }
+        let op = Op::Syscall { nr: vals[0], args: [vals[1], vals[2], vals[3], vals[4], vals[5], vals[6]] };
+        let rty = i64_ty(self.ctx);
+        Ok((self.val(op, rty), rty))
     }
     fn alloc_expr(&mut self, form: SexpId, es: &[SexpId], span: SpanId) -> LResult<(SVal, TypeId)> {
         if es.len() < 3 {

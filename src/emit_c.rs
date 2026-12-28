@@ -11,6 +11,9 @@ const PRELUDE: &str = r#"#include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+extern long syscall(long nr, ...);
+#endif
 static inline void larp_trap_overflow(void){abort();}
 static inline void larp_trap_bounds(void){abort();}
 static inline uint64_t larp_get_bits(const uint8_t*p,uint64_t pos,uint32_t bits){uint64_t r=0;for(uint32_t i=0;i<bits;i++){uint64_t bp=pos+i;if((p[bp>>3]>>(bp&7))&1u)r|=1ull<<i;}return r;}
@@ -479,8 +482,26 @@ impl<'a> Emitter<'a> {
         // Predeclare every SSA temp zero-initialized: branch-defined temps
         // used in merges then never trip -Wmaybe-uninitialized, and block
         // emission order no longer matters for declarations.
+        // Fixed values defined by an Alloc are heap buffers (pointer
+        // temps), not stack arrays.
+        let alloc_fixed: std::collections::HashSet<u32> = ir
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .filter_map(|ins| match (&ins.op, ins.res) {
+                (Op::Alloc { ty, .. }, Some(r)) if matches!(self.ctx.types[ty.0 as usize], TypeInfo::Fixed { .. }) => Some(r.0),
+                _ => None,
+            })
+            .collect();
         for (vi, ty) in ir.vals.iter().enumerate() {
             if let TypeInfo::Fixed { len, elem } = self.ctx.types[ty.0 as usize].clone() {
+                if alloc_fixed.contains(&(vi as u32)) {
+                    self.line(&format!("{}* t{} = NULL;", self.cty(elem), vi));
+                    if !self.used.get(vi).copied().unwrap_or(false) {
+                        self.line(&format!("(void)t{};", vi));
+                    }
+                    continue;
+                }
                 self.line(&format!("{} t{}[{}] = {{0}};", self.cty(elem), vi, len));
                 if !self.used.get(vi).copied().unwrap_or(false) {
                     self.line(&format!("(void)t{};", vi));
@@ -989,10 +1010,15 @@ impl<'a> Emitter<'a> {
                     self.line(&format!("{} = {};", d, e));
                 }
             }
-            Op::Slice { base, len } => {
+            Op::Slice { base, off, len } => {
                 if let Some(d) = res_decl(self, ir, ins) {
                     let _bt = self.val_ty(ir, *base);
-                    let ptr = self.base_ptr_ir(ir, *base);
+                    let mut ptr = self.base_ptr_ir(ir, *base);
+                    if let Some(ov) = off {
+                        // C pointer arithmetic scales by the element
+                        // size itself; the offset is in elements.
+                        ptr = format!("{} + {}", ptr, tn(*ov));
+                    }
                     let sty = self.cty(self.val_ty(ir, ins.res.unwrap()));
                     self.line(&format!("{} = ({} ){{ {}, {} }};", d, sty, ptr, tn(*len)));
                 }
@@ -1001,6 +1027,10 @@ impl<'a> Emitter<'a> {
                 if let Some(r) = ins.res {
                     let dst = format!("t{}", r.0);
                     let lt = tn(*len);
+                    if let TypeInfo::Fixed { elem, .. } = self.ctx.types[ty.0 as usize].clone() {
+                        let et = self.cty(elem);
+                        self.line(&format!("{} = ({et}*)calloc((uint64_t){} ? (uint64_t){} : 1, sizeof({et}));", dst, lt, lt));
+                    } else {
                     self.line(&format!("memset(&{}, 0, sizeof({}));", dst, dst));
                     match self.ctx.types[ty.0 as usize].clone() {
                         TypeInfo::Soa { elem, tight, .. } => {
@@ -1036,6 +1066,7 @@ impl<'a> Emitter<'a> {
                         }
                         _ => {}
                     }
+                    }
                 }
             }
             Op::Addr { place } => {
@@ -1067,6 +1098,16 @@ impl<'a> Emitter<'a> {
             Op::Bswap { a, .. } => {
                 if let Some(d) = res_decl(self, ir, ins) {
                     self.line(&format!("{} = {};", d, tn(*a)));
+                }
+            }
+            Op::Syscall { nr, args } => {
+                if let Some(d) = res_decl(self, ir, ins) {
+                    let mut call = format!("syscall((long){}", tn(*nr));
+                    for a in args {
+                        call.push_str(&format!(", (long){}", tn(*a)));
+                    }
+                    call.push(')');
+                    self.line(&format!("{} = (int64_t){};", d, call));
                 }
             }
             Op::Trap => {

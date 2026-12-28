@@ -57,6 +57,10 @@ fn load_module(path: &str) -> Result<(Ctx, String, Module), String> {
         Ok(f) => f,
         Err(e) => return Err(e.line(&ctx)),
     };
+    let forms = match crate::resolve_imports(&mut ctx, path, forms) {
+        Ok(f) => f,
+        Err(e) => return Err(e),
+    };
     let mut fuel = Fuel::default();
     match check::compile(&mut ctx, &forms, &mut fuel) {
         Ok(m) => Ok((ctx, src, m)),
