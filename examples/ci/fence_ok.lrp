@@ -1,0 +1,2 @@
+;; CI smoke: memory fences in all three modes compile and run.
+(fn main [] i32 (do (fence acq) (fence rel) (fence seq) 0))

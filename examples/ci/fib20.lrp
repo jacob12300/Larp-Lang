@@ -1,0 +1,9 @@
+;; CI smoke: recursive fib(20) == 6765, checked at compile time
+;; (top-level check) and again at runtime in main.
+(fn fib [(n i32)] i32
+  (if (< n (as 2 i32))
+      n
+      (+ (fib (- n (as 1 i32))) (fib (- n (as 2 i32))))))
+(check (= (fib 20) 6765))
+(fn main [] i32
+  (if (= (fib 20) 6765) 0 1))

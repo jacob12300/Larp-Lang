@@ -1,0 +1,4 @@
+;; CI smoke: division by zero must exit NON-zero (102).
+(fn main [] i32
+  (let [z (as 0 i32)]
+    (/ (as 1 i32) z)))

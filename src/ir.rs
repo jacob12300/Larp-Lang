@@ -62,6 +62,11 @@ pub enum Op {
     /// `name` (a module const), plus `byte_off`. Pure: no allocation,
     /// no memory access — safe to hoist/deduplicate.
     RodataAddr { name: String, byte_off: u64 },
+    /// Slice over a `.rodata` constant array: result is a pointer
+    /// to a backend-managed static header `{data, len}` for the
+    /// (name, byte_off, len_elems) triple — zero allocation, valid
+    /// for the process lifetime, safe to return. Pure at IR level.
+    RodataSlice { name: String, byte_off: u64, len_elems: u64 },
     Alloc { ty: TypeId, len: ValId },
     Addr { place: AddrPlace },
     Bswap { a: ValId, ty: TypeId },
@@ -127,7 +132,7 @@ impl Op {
         match self {
             Op::Copy(a) | Op::Cast { a, .. } | Op::Bswap { a, .. } => f(*a),
             Op::Load(_) | Op::ConstI(_) | Op::ConstF(_) | Op::ConstBool(_) | Op::Fence | Op::Trap => {}
-            Op::RodataAddr { .. } => {}
+            Op::RodataAddr { .. } | Op::RodataSlice { .. } => {}
             Op::Syscall { nr, args } => {
                 f(*nr);
                 for a in args {
@@ -237,7 +242,7 @@ impl Op {
                 v.push(*len);
                 v
             }
-            Op::RodataAddr { .. } => Vec::new(),
+            Op::RodataAddr { .. } | Op::RodataSlice { .. } => Vec::new(),
             Op::Alloc { len, .. } => vec![*len],
             Op::Addr { place } => match place {
                 AddrPlace::Slot(_) => Vec::new(),

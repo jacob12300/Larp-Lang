@@ -773,6 +773,18 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
+            Op::RodataSlice { name, byte_off, len_elems } => {
+                if let Some(d) = res_decl(self, ir, ins) {
+                    let rty = self.val_ty(ir, ins.res.unwrap());
+                    let elem = match &self.ctx.types[rty.0 as usize] {
+                        TypeInfo::Slice { elem } => *elem,
+                        _ => unit_ty(),
+                    };
+                    let et = self.cty(elem);
+                    let nm = format!("larp_{}", sanitize(name));
+                    self.line(&format!("{} = ({} ){{ ({}*)((const uint8_t*)(const void*){} + {}ull), {}ull }};", d, self.cty(rty), et, nm, byte_off, len_elems));
+                }
+            }
             Op::ConstI(v) => {
                 if let Some(d) = res_decl(self, ir, ins) {
                     let ty = self.val_ty(ir, ins.res.unwrap());

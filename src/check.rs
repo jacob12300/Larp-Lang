@@ -1125,17 +1125,10 @@ pub fn compile(ctx: &mut Ctx, forms: &[SexpId], fuel: &mut Fuel) -> LResult<Modu
     for idx in 0..module.entries.len() {
         if !module.entries[idx].body.is_empty() {
             let t = std::time::Instant::now();
-            let (ir, lits, repair) = FnCheck::lower(ctx, &module, idx, &sigs, &fn_index, false)?;
+            let (ir, lits) = FnCheck::lower(ctx, &module, idx, &sigs, &fn_index)?;
             phase_add(&IR_NS, t);
-            if repair {
-                // A constant slice escapes this frame: re-lower with
-                // heap-backed constant slices so the value stays sound.
-                let (ir2, _, _) = FnCheck::lower(ctx, &module, idx, &sigs, &fn_index, true)?;
-                module.entries[idx].ir = Some(ir2);
-            } else {
-                module.entries[idx].ir = Some(ir);
-                module.consts.extend(lits);
-            }
+            module.entries[idx].ir = Some(ir);
+            module.consts.extend(lits);
         }
     }
     let mut cn = 0usize;
@@ -1160,15 +1153,10 @@ pub fn compile(ctx: &mut Ctx, forms: &[SexpId], fuel: &mut Fuel) -> LResult<Modu
             });
             let idx = module.entries.len() - 1;
             let t = std::time::Instant::now();
-            let (ir, lits, repair) = FnCheck::lower(ctx, &module, idx, &sigs, &fn_index, false)?;
+            let (ir, lits) = FnCheck::lower(ctx, &module, idx, &sigs, &fn_index)?;
             phase_add(&IR_NS, t);
-            if repair {
-                let (ir2, _, _) = FnCheck::lower(ctx, &module, idx, &sigs, &fn_index, true)?;
-                module.entries[idx].ir = Some(ir2);
-            } else {
-                module.entries[idx].ir = Some(ir);
-                module.consts.extend(lits);
-            }
+            module.entries[idx].ir = Some(ir);
+            module.consts.extend(lits);
             module.checks.push(idx as u32);
         }
     }
@@ -1261,14 +1249,10 @@ struct FnCheck<'a> {
     /// (result val, span) of every Slice op and Slot-addr emitted,
     /// for E025 escape diagnostics.
     esc_spans: Vec<(SVal, SpanId)>,
-    /// Header tmp slots backing `.rodata` constant slices: their
-    /// data is immortal but the header word pair is frame-local,
-    /// so such slices are second-class like local-array slices.
-    rodata_header_slots: Vec<u32>,
-    /// Repair mode: const slices materialise heap-backed (see
-    /// `escape_check`); set on the second lowering pass when a
-    /// rodata slice was found to escape.
-    heap_const_slices: bool,
+    /// Result vals of `.rodata` constant slices emitted in this
+    /// fn (for the E025 mutation sink; the slices themselves are
+    /// `'static` and may freely escape).
+    rodata_vals: Vec<SVal>,
 }
 
 impl<'a> FnCheck<'a> {
@@ -1277,22 +1261,21 @@ impl<'a> FnCheck<'a> {
     /// read locally, and stored into frame-local aggregates (the
     /// Writer-over-local-buffer idiom), but it must not be returned
     /// or stored into memory that can outlive the call. Slices of
-    /// `.rodata` constant arrays are likewise second-class (their
-    /// header pair is a frame temp) and additionally immutable.
-    /// Taint flows through copies, slots, selects and aggregate
-    /// construction; sinks are `Ret`, the value operand of
-    /// `IndexSt`/`FieldSt`/`BitSt`, `Syscall` arguments, and (for
-    /// rodata slices) `IndexSt` bases. Call arguments are
-    /// deliberately not sinks: passing a `~mut` aggregate holding
-    /// the slice to a helper that only touches it during the call
-    /// is the sanctioned pattern.
-    fn escape_check(&self) -> LResult<bool> {
+    /// `.rodata` constant arrays are `'static` (data and header both
+    /// have process lifetime) and may escape freely, but are
+    /// immutable: storing through one is E025. Taint flows through
+    /// copies, slots, selects and aggregate construction; sinks are
+    /// `Ret` and the value operand of `IndexSt`/`FieldSt`/`BitSt`/
+    /// `Syscall` (local kind), and `IndexSt` bases (rodata kind).
+    /// Call arguments are deliberately not sinks: passing a `~mut`
+    /// aggregate holding the slice to a helper that only touches it
+    /// during the call is the sanctioned pattern.
+    fn escape_check(&self) -> LResult<()> {
         use crate::fxhash::{FxHashMap, FxHashSet};
-        if self.fixed_local_slots.is_empty() && self.rodata_header_slots.is_empty() {
-            return Ok(false);
+        if self.fixed_local_slots.is_empty() && self.rodata_vals.is_empty() {
+            return Ok(());
         }
         let fixed: FxHashSet<u32> = self.fixed_local_slots.iter().copied().collect();
-        let rodata_hdrs: FxHashSet<u32> = self.rodata_header_slots.iter().copied().collect();
         let mut defs: Vec<Option<&Op>> = vec![None; self.ir.vals.len()];
         for b in &self.ir.blocks {
             for ins in &b.ops {
@@ -1309,33 +1292,27 @@ impl<'a> FnCheck<'a> {
         let mut val_spans: [FxHashMap<SVal, SpanId>; 2] = [Default::default(), Default::default()];
         let mut slot_taints: [FxHashSet<u32>; 2] = [Default::default(), Default::default()];
         let mut slot_spans: [FxHashMap<u32, SpanId>; 2] = [Default::default(), Default::default()];
+        let span_lookup: FxHashMap<SVal, SpanId> = self.esc_spans.iter().copied().collect();
         for (v, sp) in &self.esc_spans {
-            let kind = match def_of(*v) {
+            let origin = match def_of(*v) {
                 Some(Op::Slice { base, .. }) => {
-                    if matches!(def_of(*base), Some(Op::Load(s)) if fixed.contains(s)) {
-                        Some(0usize)
-                    } else {
-                        None
-                    }
+                    matches!(def_of(*base), Some(Op::Load(s)) if fixed.contains(s))
                 }
-                Some(Op::Addr { place: AddrPlace::Slot(s) }) => {
-                    if rodata_hdrs.contains(s) {
-                        Some(1usize)
-                    } else if fixed.contains(s) {
-                        Some(0usize)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
+                Some(Op::Addr { place: AddrPlace::Slot(s) }) => fixed.contains(s),
+                _ => false,
             };
-            if let Some(k) = kind {
-                taints[k].insert(*v);
-                val_spans[k].insert(*v, *sp);
+            if origin {
+                taints[0].insert(*v);
+                val_spans[0].insert(*v, *sp);
             }
         }
+        for v in &self.rodata_vals {
+            let sp = span_lookup.get(v).copied().unwrap_or(self.fn_span);
+            taints[1].insert(*v);
+            val_spans[1].insert(*v, sp);
+        }
         if taints[0].is_empty() && taints[1].is_empty() {
-            return Ok(false);
+            return Ok(());
         }
         let buf_ty = |v: SVal| -> bool {
             let ty = self.ir.vals.get(v.0 as usize).copied().unwrap_or(unit_ty());
@@ -1462,84 +1439,53 @@ impl<'a> FnCheck<'a> {
         let mut changed = true;
         while changed {
             changed = false;
-            let (taints0, slot_taints0, val_spans0, slot_spans0) = (&mut taints[0], &mut slot_taints[0], &mut val_spans[0], &mut slot_spans[0]);
-            propagate!(changed, taints0, slot_taints0, val_spans0, slot_spans0);
-            let (taints1, slot_taints1, val_spans1, slot_spans1) = (&mut taints[1], &mut slot_taints[1], &mut val_spans[1], &mut slot_spans[1]);
-            propagate!(changed, taints1, slot_taints1, val_spans1, slot_spans1);
+            let (t0, st0, vs0, ss0) = (&mut taints[0], &mut slot_taints[0], &mut val_spans[0], &mut slot_spans[0]);
+            propagate!(changed, t0, st0, vs0, ss0);
+            let (t1, st1, vs1, ss1) = (&mut taints[1], &mut slot_taints[1], &mut val_spans[1], &mut slot_spans[1]);
+            propagate!(changed, t1, st1, vs1, ss1);
         }
-        let sink = |v: &SVal| -> Option<(usize, SpanId)> {
-            for k in 0..2 {
-                if taints[k].contains(v) {
-                    return Some((k, val_spans[k].get(v).copied().unwrap_or(self.fn_span)));
-                }
-            }
-            None
-        };
-        let esc_msg = |k: usize, ret: bool| -> String {
-            match (k, ret) {
-                (0, true) => "returning a slice or reference of a local fixed array".to_string(),
-                (0, false) => "slice or reference of a local fixed array escapes its frame".to_string(),
-                (1, true) => "returning a slice of a constant array (frame-local header)".to_string(),
-                _ => "slice of a constant array escapes its frame".to_string(),
-            }
-        };
-        // Verdicts: a local-array escape is a hard E025. A rodata
-        // slice escape is repaired by re-lowering this function with
-        // heap-backed constant slices (allocation only where the
-        // value genuinely outlives the frame). Mutating a rodata
-        // slice is E025 unless repair applies (heap copies are
-        // legitimately mutable).
-        let mut local_err: Option<Err> = None;
-        let mut mut_err: Option<Err> = None;
-        let mut rodata_escape = false;
-        let note = |hit: Option<(usize, SpanId)>, ret: bool,
-                        local_err: &mut Option<Err>, rodata_escape: &mut bool| {
-            if let Some((k, sp)) = hit {
-                if k == 0 {
-                    if local_err.is_none() {
-                        *local_err = Some(err("E025", sp, "escaping-ref", esc_msg(0, ret)));
-                    }
-                } else {
-                    *rodata_escape = true;
-                }
+        let sink0 = |v: &SVal| -> Option<SpanId> {
+            if taints[0].contains(v) {
+                Some(val_spans[0].get(v).copied().unwrap_or(self.fn_span))
+            } else {
+                None
             }
         };
         for b in &self.ir.blocks {
             for ins in &b.ops {
                 match &ins.op {
                     Op::IndexSt { base, val, .. } => {
-                        note(sink(val), false, &mut local_err, &mut rodata_escape);
-                        if taints[1].contains(base) && mut_err.is_none() {
+                        if let Some(sp) = sink0(val) {
+                            return Err(err("E025", sp, "escaping-ref", "slice or reference of a local fixed array escapes its frame".to_string()));
+                        }
+                        if taints[1].contains(base) {
                             let sp = val_spans[1].get(base).copied().unwrap_or(self.fn_span);
-                            mut_err = Some(err("E025", sp, "escaping-ref", "cannot mutate a slice of a constant array".to_string()));
+                            return Err(err("E025", sp, "escaping-ref", "cannot mutate a slice of a constant array".to_string()));
                         }
                     }
                     Op::FieldSt { val, .. } | Op::BitSt { val, .. } => {
-                        note(sink(val), false, &mut local_err, &mut rodata_escape);
+                        if let Some(sp) = sink0(val) {
+                            return Err(err("E025", sp, "escaping-ref", "slice or reference of a local fixed array escapes its frame".to_string()));
+                        }
                     }
                     Op::Syscall { nr, args } => {
-                        note(sink(nr).or_else(|| args.iter().find_map(sink)), false, &mut local_err, &mut rodata_escape);
+                        if let Some(sp) = sink0(nr).or_else(|| args.iter().find_map(|a| sink0(a))) {
+                            return Err(err("E025", sp, "escaping-ref", "slice or reference of a local fixed array escapes its frame".to_string()));
+                        }
                     }
                     _ => {}
                 }
             }
             if let Some(Term::Ret(v)) = &b.term {
-                note(sink(v), true, &mut local_err, &mut rodata_escape);
+                if let Some(sp) = sink0(v) {
+                    return Err(err("E025", sp, "escaping-ref", "returning a slice or reference of a local fixed array".to_string()));
+                }
             }
         }
-        if let Some(e) = local_err {
-            return Err(e);
-        }
-        if rodata_escape {
-            return Ok(true);
-        }
-        if let Some(e) = mut_err {
-            return Err(e);
-        }
-        Ok(false)
+        Ok(())
     }
 
-    fn lower(ctx: &'a mut Ctx, module: &Module, idx: usize, sigs: &'a [Sig], fn_index: &'a crate::fxhash::FxHashMap<u32, usize>, heap_const: bool) -> LResult<(IrFn, Vec<ConstInfo>, bool)> {
+    fn lower(ctx: &'a mut Ctx, module: &Module, idx: usize, sigs: &'a [Sig], fn_index: &'a crate::fxhash::FxHashMap<u32, usize>) -> LResult<(IrFn, Vec<ConstInfo>)> {
         let entry = &module.entries[idx];
         let fname = ctx.sym_name(entry.name).to_string();
         let params = entry.params.clone();
@@ -1552,7 +1498,7 @@ impl<'a> FnCheck<'a> {
             ctx, sigs, fn_index, consts, ret_ty: ret, ir: IrFn::new(fname), cur: 0, terminated: false,
             locals: Vec::new(), scopes: Vec::new(), lin: Vec::new(), defers: Vec::new(),
             narrow: Vec::new(), nonzero: Vec::new(), loops: Vec::new(), has_sys, depth: 0, tmpn: 0, fn_span: span,
-            lit_consts: Vec::new(), litn: 0, fixed_local_slots: Vec::new(), esc_spans: Vec::new(), rodata_header_slots: Vec::new(), heap_const_slices: heap_const,
+            lit_consts: Vec::new(), litn: 0, fixed_local_slots: Vec::new(), esc_spans: Vec::new(), rodata_vals: Vec::new(),
         };
         ck.cur = ck.ir.new_block();
         for p in &params {
@@ -1591,10 +1537,10 @@ impl<'a> FnCheck<'a> {
                 ck.term(Term::Ret(v));
             }
         }
-        let repair = ck.escape_check()?;
+        ck.escape_check()?;
         let mut ir = std::mem::replace(&mut ck.ir, IrFn::new(String::new()));
         crate::ir::optimize(ck.ctx, &mut ir);
-        Ok((ir, std::mem::take(&mut ck.lit_consts), repair))
+        Ok((ir, std::mem::take(&mut ck.lit_consts)))
     }
 
     // -- IR builder --
@@ -1744,9 +1690,6 @@ impl<'a> FnCheck<'a> {
     /// registered as synthetic module consts so every backend keeps
     /// their bytes in `.rodata` (zero heap, zero `mmap`).
     fn const_slice_base(&mut self, form: SexpId, span: SpanId) -> Option<(String, TypeId, TypeId)> {
-        if self.heap_const_slices {
-            return None;
-        }
         if let Some(s) = self.ctx.sym_of(form) {
             let found = self.consts.iter().find(|c| c.name == s).map(|c| (c.ty, c.val.clone()));
             if let Some((ty, ConstVal::Array(_))) = found {
@@ -1785,26 +1728,16 @@ impl<'a> FnCheck<'a> {
         Some((self.ctx.sym_name(name).to_string(), fty, elem))
     }
 
-    /// Build a slice over a `.rodata` array: the header is a stack
-    /// temp slot (`[2]usize` = {data ptr, len}), filled from a pure
-    /// `RodataAddr`. No allocation anywhere — the construction is
-    /// idempotent stack stores, so loop nests cannot leak.
+    /// Build a slice over a `.rodata` array. The data has static
+    /// lifetime and the backend supplies a static header, so the
+    /// resulting slice may be returned/stored freely — zero
+    /// allocation on every path. Mutation is rejected (E025).
     fn emit_rodata_slice(&mut self, name: String, elem: TypeId, off_elems: u64, len_elems: u64, span: SpanId) -> (SVal, TypeId) {
         let sty = slice_ty(self.ctx, elem);
-        let uty = usize_ty(self.ctx);
-        let hty = self.fixed_ty_of(2, uty);
-        let slot = self.tmp_slot(hty);
-        self.rodata_header_slots.push(slot);
-        let base = self.load_slot(slot, hty);
         let esize = type_size(self.ctx, elem).max(1);
-        let pv = self.val(Op::RodataAddr { name, byte_off: off_elems * esize }, uty);
-        let i0 = self.usize_const(0);
-        self.stmt_op(Op::IndexSt { base, idx: i0, len: None, val: pv });
-        let i1 = self.usize_const(1);
-        let ln = self.usize_const(len_elems);
-        self.stmt_op(Op::IndexSt { base, idx: i1, len: None, val: ln });
-        let r = self.val(Op::Addr { place: AddrPlace::Slot(slot) }, sty);
+        let r = self.val(Op::RodataSlice { name, byte_off: off_elems * esize, len_elems }, sty);
         self.esc_spans.push((r, span));
+        self.rodata_vals.push(r);
         (r, sty)
     }
 

@@ -1,0 +1,2 @@
+;; CI smoke: trivially returns 0 on every target.
+(fn main [] i32 0)

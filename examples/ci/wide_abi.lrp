@@ -1,0 +1,12 @@
+;; CI smoke: 10 i64 args + 10 f64 args — exercises SysV register/
+;; stack split, Win64 shadow space + xmm6-15 callees, AAPCS64
+;; register exhaustion to the stack, and Darwin packing.
+(fn wide [(a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64)
+          (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64) (f8 f64) (f9 f64) (f10 f64)] i32
+  (let [si (+ (+ (+ (+ (+ (+ (+ (+ (+ a1 a2) a3) a4) a5) a6) a7) a8) a9) a10)
+        sf (+ (+ (+ (+ (+ (+ (+ (+ (+ f1 f2) f3) f4) f5) f6) f7) f8) f9) f10)]
+    (if (= si (as 55 i64))
+        (if (= sf (as 5.5 f64)) 0 2)
+        1)))
+(fn main [] i32
+  (wide 1 2 3 4 5 6 7 8 9 10 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5 1.0))

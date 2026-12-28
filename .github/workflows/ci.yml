@@ -1,0 +1,204 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    name: build-and-test (linux-x64 host, cross-compile all targets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo test --release
+        run: cargo test --release
+      - name: cargo build --release
+        run: cargo build --release
+      - name: cross-compile examples/ci for all 5 targets (+ core_demo for linux)
+        run: |
+          set -euo pipefail
+          LARP=./target/release/larp
+          for tgt in linux-x64 linux-arm64 win-x64 win-arm64 mac-arm64; do
+            mkdir -p "dist/$tgt"
+            for src in examples/ci/*.lrp; do
+              name=$(basename "$src" .lrp)
+              case "$tgt" in
+                win-*) out="dist/$tgt/$name.exe" ;;
+                *)     out="dist/$tgt/$name" ;;
+              esac
+              "$LARP" build "$src" -o "$out" --target "$tgt" --opt
+            done
+          done
+          "$LARP" build examples/core_demo.lrp -o dist/linux-x64/core_demo --target linux-x64 --opt
+          "$LARP" build examples/core_demo.lrp -o dist/linux-arm64/core_demo --target linux-arm64 --opt
+          echo "=== exact cross-compiled sizes ==="
+          ls -l dist/linux-x64 dist/linux-arm64 dist/win-x64 dist/win-arm64 dist/mac-arm64
+      - name: upload linux-x64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-linux-x64
+          path: dist/linux-x64/*
+      - name: upload linux-arm64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-linux-arm64
+          path: dist/linux-arm64/*
+      - name: upload win-x64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-win-x64
+          path: dist/win-x64/*
+      - name: upload win-arm64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-win-arm64
+          path: dist/win-arm64/*
+      - name: upload mac-arm64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-mac-arm64
+          path: dist/mac-arm64/*
+
+  run-linux-x64:
+    name: run linux-x64 (native)
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: larp-linux-x64
+          path: bin
+      - name: execute all binaries
+        run: |
+          set +e
+          chmod +x bin/*
+          fail=0
+          for prog in exit0 fib20 soa_step fence_ok alloc_ok wide_abi core_demo; do
+            ./bin/$prog; rc=$?
+            echo "$prog -> exit $rc (expected 0)"
+            if [ $rc -ne 0 ]; then fail=1; fi
+          done
+          for prog in trap_ovf trap_div0; do
+            ./bin/$prog 2>/dev/null; rc=$?
+            echo "$prog -> exit $rc (expected non-zero)"
+            if [ $rc -eq 0 ]; then fail=1; fi
+          done
+          if [ $fail -ne 0 ]; then echo "FAIL: unexpected exit codes"; exit 1; fi
+          echo "linux-x64: all exit codes as expected"
+
+  run-linux-arm64:
+    name: run linux-arm64 (native)
+    needs: build-and-test
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: larp-linux-arm64
+          path: bin
+      - name: execute all binaries
+        run: |
+          set +e
+          chmod +x bin/*
+          fail=0
+          for prog in exit0 fib20 soa_step fence_ok alloc_ok wide_abi core_demo; do
+            ./bin/$prog; rc=$?
+            echo "$prog -> exit $rc (expected 0)"
+            if [ $rc -ne 0 ]; then fail=1; fi
+          done
+          for prog in trap_ovf trap_div0; do
+            ./bin/$prog 2>/dev/null; rc=$?
+            echo "$prog -> exit $rc (expected non-zero)"
+            if [ $rc -eq 0 ]; then fail=1; fi
+          done
+          if [ $fail -ne 0 ]; then echo "FAIL: unexpected exit codes"; exit 1; fi
+          echo "linux-arm64: all exit codes as expected"
+
+  run-win-x64:
+    name: run win-x64 (native)
+    needs: build-and-test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: larp-win-x64
+          path: bin
+      - name: execute all binaries
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $fail = 0
+          foreach ($prog in @('exit0','fib20','soa_step','fence_ok','alloc_ok','wide_abi')) {
+            & ".\bin\$prog.exe"
+            $rc = $LASTEXITCODE
+            Write-Host "$prog -> exit $rc (expected 0)"
+            if ($rc -ne 0) { $fail = 1 }
+          }
+          foreach ($prog in @('trap_ovf','trap_div0')) {
+            & ".\bin\$prog.exe" 2>$null
+            $rc = $LASTEXITCODE
+            Write-Host "$prog -> exit $rc (expected non-zero)"
+            if ($rc -eq 0) { $fail = 1 }
+          }
+          if ($fail -ne 0) { Write-Host "FAIL: unexpected exit codes"; exit 1 }
+          Write-Host "win-x64: all exit codes as expected"
+
+  run-win-arm64:
+    name: run win-arm64 (native)
+    needs: build-and-test
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: larp-win-arm64
+          path: bin
+      - name: execute all binaries
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $fail = 0
+          foreach ($prog in @('exit0','fib20','soa_step','fence_ok','alloc_ok','wide_abi')) {
+            & ".\bin\$prog.exe"
+            $rc = $LASTEXITCODE
+            Write-Host "$prog -> exit $rc (expected 0)"
+            if ($rc -ne 0) { $fail = 1 }
+          }
+          foreach ($prog in @('trap_ovf','trap_div0')) {
+            & ".\bin\$prog.exe" 2>$null
+            $rc = $LASTEXITCODE
+            Write-Host "$prog -> exit $rc (expected non-zero)"
+            if ($rc -eq 0) { $fail = 1 }
+          }
+          if ($fail -ne 0) { Write-Host "FAIL: unexpected exit codes"; exit 1 }
+          Write-Host "win-arm64: all exit codes as expected"
+
+  run-mac-arm64:
+    name: run mac-arm64 (native)
+    needs: build-and-test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: larp-mac-arm64
+          path: bin
+      - name: execute all binaries
+        run: |
+          set +e
+          chmod +x bin/*
+          fail=0
+          for prog in exit0 fib20 soa_step fence_ok alloc_ok wide_abi; do
+            ./bin/$prog >"$prog.out" 2>"$prog.err"; rc=$?
+            echo "$prog -> exit $rc (expected 0)"
+            if [ $rc -ne 0 ]; then
+              fail=1
+              echo "--- $prog stdout ---"; cat "$prog.out"
+              echo "--- $prog stderr ---"; cat "$prog.err"
+            fi
+          done
+          for prog in trap_ovf trap_div0; do
+            ./bin/$prog >"$prog.out" 2>"$prog.err"; rc=$?
+            echo "$prog -> exit $rc (expected non-zero)"
+            if [ $rc -eq 0 ]; then fail=1; fi
+          done
+          if [ $fail -ne 0 ]; then echo "FAIL: unexpected exit codes"; exit 1; fi
+          echo "mac-arm64: all exit codes as expected"

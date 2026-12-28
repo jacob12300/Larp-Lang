@@ -241,7 +241,8 @@ impl LiveRuntime {
     ) -> Result<usize, String> {
         let rodata_base = align_up(self.bump, 8);
         let code_base = align_up(rodata_base + obj.rodata.len(), 16);
-        let need = code_base + obj.code.len();
+        let bss_base = align_up(code_base + obj.code.len(), 8);
+        let need = bss_base + obj.bss_size as usize;
         if need > SLAB_SIZE {
             return Err(live_err(&self.file, "code slab exhausted"));
         }
@@ -252,6 +253,7 @@ impl LiveRuntime {
         unsafe {
             std::ptr::copy_nonoverlapping(obj.rodata.as_ptr(), self.slab.add(rodata_base), obj.rodata.len());
             std::ptr::copy_nonoverlapping(obj.code.as_ptr(), self.slab.add(code_base), obj.code.len());
+            std::ptr::write_bytes(self.slab.add(bss_base), 0, obj.bss_size as usize);
         }
         let slab_addr = self.slab as u64;
         let resolve = |sym: &str| -> u64 {
@@ -265,7 +267,7 @@ impl LiveRuntime {
             match obj.syms.get(sym) {
                 Some(SymVal::Code(o)) => slab_addr + code_base as u64 + *o,
                 Some(SymVal::Rodata(o)) => slab_addr + rodata_base as u64 + *o,
-                Some(SymVal::Bss(o)) => slab_addr + *o,
+                Some(SymVal::Bss(o)) => slab_addr + bss_base as u64 + *o,
                 None => 0,
             }
         };

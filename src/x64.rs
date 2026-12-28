@@ -275,6 +275,13 @@ fn mov_m_r_sz(e: &mut Enc, m: &Mem, s: u8, sz: u32) {
     e.modrm(s, m);
 }
 /// `mov [m], 0` of `sz` bytes (1, 2, 4 or 8) via immediate store.
+/// `mov qword [m], imm32` (sign-extended).
+fn mov_m_imm32s(e: &mut Enc, m: &Mem, v: i32) {
+    rex_rr(e, true, 0, m);
+    e.e1(0xC7);
+    e.modrm(0, m);
+    e.e4(v as u32);
+}
 fn mov_m_imm0(e: &mut Enc, m: &Mem, sz: u32) {
     match sz {
         8 => {
@@ -1059,6 +1066,7 @@ struct FnGen<'a> {
     frame_bytes: i32,
     transparent: crate::fxhash::FxHashMap<ValId, u32>,
     slice_ptrvals: crate::fxhash::FxHashSet<ValId>,
+    rodahdrs: &'a std::collections::HashMap<(String, u64, u64), String>,
 }
 
 impl<'a> FnGen<'a> {
@@ -1867,12 +1875,26 @@ impl<'a> FnGen<'a> {
             let loc = arg_locs[i + off];
             // Load incoming word/value into S1 (int) or xmm14 (float).
             let is_xmm = matches!(loc, ArgLoc::Xmm(_));
+            // A float param passed on the stack (SysV xi>=8, Win64
+            // pos>=4) may still be homed in an Xmm register by
+            // regalloc (stack params carry no hint), so it must be
+            // loaded into the XMM scratch and stored with
+            // store_xmm_raw, not via the GPR word path.
+            let pfloat = scalar_of(self.ctx, pty).map_or(false, |s| s.float)
+                && !is_block_ty(self.ctx, pty);
             if is_xmm {
                 let r = match loc {
                     ArgLoc::Xmm(r) => r,
                     _ => unreachable!(),
                 };
                 movsd_load(self.enc, 14, &Mem::Off(RBP, self.save_x_disp - 8 * r as i32));
+            } else if pfloat {
+                let si = match loc {
+                    ArgLoc::Stack(si) => si,
+                    _ => unreachable!(),
+                };
+                let stack_base = if self.set.abi == Abi::Win64 { 48 } else { 16 };
+                movsd_load(self.enc, 14, &Mem::Off(RBP, stack_base + 8 * si as i32));
             } else {
                 match loc {
                     ArgLoc::Gpr(r) => {
@@ -1890,7 +1912,7 @@ impl<'a> FnGen<'a> {
                 let size = self.agg_size(v);
                 self.var_ptr(v, S2);
                 memcpy_regs(self.enc, S2, S1, size);
-            } else if is_xmm {
+            } else if is_xmm || pfloat {
                 self.store_xmm_raw(v, 14);
             } else {
                 self.store_word(v, S1);
@@ -2333,6 +2355,34 @@ impl<'a> FnGen<'a> {
                     self.finish_gpr(r, d);
                 }
             }
+            Op::RodataSlice { name, byte_off, len_elems } => {
+                if let Some(r) = ins.res {
+                    let d = self.res_work_gpr(r);
+                    let data_sym = format!("__const_{}", name);
+                    lea(self.enc, d, &Mem::Rip(data_sym));
+                    let mut off = *byte_off;
+                    while off > 0 {
+                        let step = off.min(0x3fff_ffff);
+                        alu_r_imm32(self.enc, 0, d, step as i32);
+                        off -= step;
+                    }
+                    let hdr_sym = self.rodahdrs[&(name.clone(), *byte_off, *len_elems)].clone();
+                    // Header address must not clobber the data
+                    // pointer when the result register is S1 itself.
+                    let hreg = if d == S1 { S2 } else { S1 };
+                    lea(self.enc, hreg, &Mem::Rip(hdr_sym));
+                    mov_m_r(self.enc, &Mem::Off(hreg, 0), d);
+                    if *len_elems <= i32::MAX as u64 {
+                        mov_m_imm32s(self.enc, &Mem::Off(hreg, 8), *len_elems as i32);
+                    } else {
+                        push_r(self.enc, RAX);
+                        mov_r_imm64(self.enc, RAX, *len_elems);
+                        mov_m_r(self.enc, &Mem::Off(hreg, 8), RAX);
+                        pop_r(self.enc, RAX);
+                    }
+                    self.finish_gpr(r, hreg);
+                }
+            }
             Op::Alloc { ty, len } => self.gen_alloc(*ty, *len, ins.res),
             Op::Addr { place } => self.gen_addr(place, ins.res),
             Op::Call { target, args } => self.gen_call(*target, args, ins.res),
@@ -2354,7 +2404,9 @@ impl<'a> FnGen<'a> {
             if from.float {
                 self.load_xmm(av, 14);
                 if from.bits != sti.bits {
-                    let pre = if sti.bits == 32 { 0xF3 } else { 0xF2 };
+                    // CVTSS2SD (F3) widens f32->f64; CVTSD2SS (F2)
+                    // narrows f64->f32: prefix follows the SOURCE.
+                    let pre = if from.bits == 32 { 0xF3 } else { 0xF2 };
                     sse_op(self.enc, pre, 0x5A, 14, &Mem::Reg(14), false);
                 }
             } else {
@@ -4289,7 +4341,7 @@ pub fn compile_native(ctx: &Ctx, module: &Module, freestanding: bool) -> LResult
 
 /// Encode one function body into `enc` (register allocation included),
 /// returning its stats and whether it uses the bump allocator.
-fn encode_one_x64(ctx: &Ctx, module: &Module, i: usize, e: &FnInfo, enc: &mut Enc, allow_simd: bool, abi: Abi) -> (FnStats, bool) {
+fn encode_one_x64(ctx: &Ctx, module: &Module, i: usize, e: &FnInfo, enc: &mut Enc, allow_simd: bool, abi: Abi, rodahdrs: &std::collections::HashMap<(String, u64, u64), String>) -> (FnStats, bool) {
     let ir = e.ir.as_ref().unwrap();
     let start = enc.buf.len();
     enc.mark(&format!("__fn_{}", i));
@@ -4326,6 +4378,7 @@ fn encode_one_x64(ctx: &Ctx, module: &Module, i: usize, e: &FnInfo, enc: &mut En
             frame_bytes: 0,
             transparent: transparent_loads(ir),
             slice_ptrvals: slice_ptrvals(ctx, ir),
+            rodahdrs,
         };
         g.gen();
         (g.spills, g.simd_loops, g.frame_bytes, g.uses_alloc)
@@ -4361,6 +4414,8 @@ pub fn compile_native_entry(
     let _ = freestanding;
     let (live, bss_size) = reachable_fns(ctx, module, entry_name)?;
     let entry_idx = live_name_index(ctx, module, entry_name);
+    let (hdr_list, hdr_map) = rodahdr_scan(module, &live);
+    let hdr_map_ref = &hdr_map;
     let mut enc = Enc::new();
     let mut uses_alloc = bss_size > 0;
     let mut per_fn: Vec<FnStats> = (0..module.entries.len()).map(|_| FnStats::default()).collect();
@@ -4368,7 +4423,7 @@ pub fn compile_native_entry(
     if threads <= 1 {
         for &i in &live {
             let e = &module.entries[i];
-            let (st, ua) = encode_one_x64(ctx, module, i, e, &mut enc, allow_simd, abi);
+            let (st, ua) = encode_one_x64(ctx, module, i, e, &mut enc, allow_simd, abi, &hdr_map);
             uses_alloc |= ua;
             per_fn[i] = st;
         }
@@ -4395,7 +4450,7 @@ pub fn compile_native_entry(
                     let mut ua_any = false;
                     for &i in part {
                         let e = &module.entries[i];
-                        let (st, ua) = encode_one_x64(ctx, module, i, e, &mut enc, allow_simd, abi);
+                        let (st, ua) = encode_one_x64(ctx, module, i, e, &mut enc, allow_simd, abi, hdr_map_ref);
                         ua_any |= ua;
                         stats.push((i, st));
                     }
@@ -4529,6 +4584,11 @@ pub fn compile_native_entry(
         }
     }
 
+    // Static slice headers for .rodata slices live in BSS; each
+    // construction rewrites them with the identical {data, len}.
+    for (n, (_k, sym)) in hdr_list.iter().enumerate() {
+        syms.insert(sym.clone(), SymVal::Bss((n as u64) * 16));
+    }
     let stats = CompileStats { per_fn, rodata_bytes: rodata.len() };
     Ok((
         ObjectFile {
@@ -4536,7 +4596,7 @@ pub fn compile_native_entry(
             syms,
             fixups,
             rodata,
-            bss_size: 0,
+            bss_size: (hdr_list.len() as u64) * 16,
             entry: "_start".to_string(),
             entry_fn: if abi == Abi::Win64 { "__win_entry".to_string() } else { format!("__fn_{}", entry_idx) },
         },
@@ -4557,6 +4617,39 @@ fn op_can_trap(op: &Op) -> bool {
 
 /// Serialize a fixed-array-of-scalars constant to its little-endian
 /// in-memory layout. Returns None for non-array/non-scalar constants.
+/// Collect the distinct `RodataSlice` triples over live fns and
+/// assign each a static-header symbol (`__rodahdr_<n>`, 16B in BSS).
+/// Sorted so codegen is deterministic.
+pub(crate) fn rodahdr_scan(
+    module: &Module,
+    live: &[usize],
+) -> (Vec<((String, u64, u64), String)>, std::collections::HashMap<(String, u64, u64), String>) {
+    let mut triples: Vec<(String, u64, u64)> = Vec::new();
+    for &i in live {
+        if let Some(ir) = &module.entries[i].ir {
+            for b in &ir.blocks {
+                for ins in &b.ops {
+                    if let Op::RodataSlice { name, byte_off, len_elems } = &ins.op {
+                        let k = (name.clone(), *byte_off, *len_elems);
+                        if !triples.contains(&k) {
+                            triples.push(k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    triples.sort();
+    let mut list = Vec::new();
+    let mut map = std::collections::HashMap::new();
+    for (n, k) in triples.into_iter().enumerate() {
+        let sym = format!("__rodahdr_{}", n);
+        map.insert(k.clone(), sym.clone());
+        list.push((k, sym));
+    }
+    (list, map)
+}
+
 pub(crate) fn serialize_const_array(ctx: &Ctx, ci: &ConstInfo) -> Option<Vec<u8>> {
     let (len, elem) = match &ctx.types[ci.ty.0 as usize] {
         TypeInfo::Fixed { len, elem } => (*len, *elem),

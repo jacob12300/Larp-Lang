@@ -1,0 +1,43 @@
+;; examples/bench_scalar.lrp — M7 benchmark: flat scalar loop with
+;; branches, table indexing and a per-iteration call (a tiny
+;; tape-machine over a 100K-entry instruction table, bigloop-style).
+;; The printed i32 accumulator must match across larp --opt,
+;; larp --no-opt and --emit=c + gcc -O2. Used for the scalar-gap
+;; diagnosis (Part 2); fixes are deferred to M8.
+(import "../lib/core.lrp")
+(import "../lib/sys_linux.lrp")
+
+(type ins (op i32) (a i32) (b i32))
+
+(fn apply [(acc i32) (x i32)] i32
+  (xor (*% acc (as 2654435761 i32)) (lsr x 3)))
+
+(fn print-i64 [(~s Sys) (v i64)] ()
+  (let [w v pow (as 1 i64) neg (as 0 i64)]
+    (do
+      (when (< w (as 0 i64))
+        (do (set neg 1) (set w (- (as 0 i64) w))))
+      (when (= neg 1) (do (sys-stdout-write ~s (slice [(as 45 u8)])) ()))
+      (for i 18 (when (>= w (* pow (as 10 i64))) (set pow (* pow (as 10 i64)))))
+      (for i 19 (when (> pow (as 0 i64))
+                  (do (sys-stdout-write ~s (slice [(+ (as 48 u8) (as (/ w pow) u8))]))
+                      (set w (- w (* (/ w pow) pow)))
+                      (set pow (/ pow (as 10 i64)))))))))
+
+(fn main [] i32
+  (let [s (Sys 0) n (as 100000 usize) t (soa n ins) acc (as 7 i32)]
+    (do
+      (for i n (do (set (get (t i) op) (as (and i (as 3 usize)) i32))
+                   (set (get (t i) a) (as (+ (and i (as 255 usize)) 3) i32))
+                   (set (get (t i) b) (as (+ (and i (as 1023 usize)) 7) i32))))
+      (for rep 200
+        (for pc n
+          (let [op (get (t pc) op) a (get (t pc) a) b (get (t pc) b)]
+            (do
+              (when (= op (as 0 i32)) (set acc (apply acc a)))
+              (when (= op (as 1 i32)) (set acc (+% acc a)))
+              (when (= op (as 2 i32)) (set acc (*% acc b)))
+              (when (= op (as 3 i32)) (set acc (xor acc (lsr b 2))))))))
+      (print-i64 ~s (as acc i64))
+      (sys-stdout-write ~s (slice [(as 10 u8)]))
+      0)))

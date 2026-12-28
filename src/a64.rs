@@ -850,6 +850,7 @@ struct FnGenA<'a> {
     frame_bytes: i32,
     transparent: crate::fxhash::FxHashMap<ValId, u32>,
     slice_ptrvals: crate::fxhash::FxHashSet<ValId>,
+    rodahdrs: &'a std::collections::HashMap<(String, u64, u64), String>,
 }
 
 impl<'a> FnGenA<'a> {
@@ -2015,6 +2016,26 @@ impl<'a> FnGenA<'a> {
                     self.finish_gpr(r, d);
                 }
             }
+            Op::RodataSlice { name, byte_off, len_elems } => {
+                if let Some(r) = ins.res {
+                    let d = self.res_work_gpr(r);
+                    let data_sym = format!("__const_{}", name);
+                    self.enc.adrp_load_add(d, &data_sym);
+                    if *byte_off > 0 {
+                        add_imm(self.enc, d, d, *byte_off as i64);
+                    }
+                    let hdr_sym = self.rodahdrs[&(name.clone(), *byte_off, *len_elems)].clone();
+                    // Header address must not clobber the data
+                    // pointer when the result register is S1 itself;
+                    // `d` is reused for the length after storing it.
+                    let hreg = if d == S1 { S2 } else { S1 };
+                    self.enc.adrp_load_add(hreg, &hdr_sym);
+                    st_x(self.enc, d, hreg, 0);
+                    add_imm(self.enc, d, 31, *len_elems as i64);
+                    st_x(self.enc, d, hreg, 8);
+                    self.finish_gpr(r, hreg);
+                }
+            }
             Op::Alloc { ty, len } => self.gen_alloc(*ty, *len, ins.res),
             Op::Addr { place } => self.gen_addr(place, ins.res),
             Op::Call { target, args } => self.gen_call(*target, args, ins.res),
@@ -2034,10 +2055,13 @@ impl<'a> FnGenA<'a> {
             if from.float {
                 self.load_xmm(av, VS1);
                 if from.bits != sti.bits {
+                    // Conversion direction follows the SOURCE width:
+                    // to f32 from f64 is fcvt_d_s; to f64 from f32
+                    // is fcvt_s_d.
                     if sti.bits == 32 {
-                        fcvt_s_d(self.enc, VS1, VS1);
-                    } else {
                         fcvt_d_s(self.enc, VS1, VS1);
+                    } else {
+                        fcvt_s_d(self.enc, VS1, VS1);
                     }
                 }
             } else {
@@ -3419,6 +3443,23 @@ impl<'a> FnGenA<'a> {
                 self.store_xmm_raw(v, VS1);
                 continue;
             }
+            // A float param passed on the stack (AAPCS64 xi>=8) may
+            // still be homed in a SIMD register by regalloc (stack
+            // params carry no hint), so load it into the vector
+            // scratch and store with store_xmm_raw, not via GPR.
+            if let Some(si) = scalar_of(self.ctx, pty) {
+                if si.float {
+                    let disp = 16 + offsets[i + off];
+                    add_imm(self.enc, S1, FP, disp as i64);
+                    if si.bits == 32 {
+                        ld_s(self.enc, VS1, S1, 0);
+                    } else {
+                        ld_d(self.enc, VS1, S1, 0);
+                    }
+                    self.store_xmm_raw(v, VS1);
+                    continue;
+                }
+            }
             match loc {
                 ArgLoc::Gpr(r) => {
                     let gi = self.set.int_params.iter().position(|x| *x == r).unwrap() as i32;
@@ -3641,7 +3682,7 @@ fn op_can_trap(op: &Op) -> bool {
 
 /// Encode one function body into `enc` (register allocation included),
 /// returning its stats and whether it uses the bump allocator.
-fn encode_one_a64(ctx: &Ctx, module: &Module, i: usize, e: &FnInfo, enc: &mut Enc, os: A64Os, allow_simd: bool) -> (FnStats, bool) {
+fn encode_one_a64(ctx: &Ctx, module: &Module, i: usize, e: &FnInfo, enc: &mut Enc, os: A64Os, allow_simd: bool, rodahdrs: &std::collections::HashMap<(String, u64, u64), String>) -> (FnStats, bool) {
     let ir = e.ir.as_ref().unwrap();
     let start = enc.buf.len();
     let calls = ir.blocks.iter().flat_map(|b| &b.ops).filter(|x| matches!(x.op, Op::Call { .. })).count();
@@ -3673,6 +3714,7 @@ fn encode_one_a64(ctx: &Ctx, module: &Module, i: usize, e: &FnInfo, enc: &mut En
         frame_bytes: 0,
         transparent: crate::x64::transparent_loads(ir),
         slice_ptrvals: crate::x64::slice_ptrvals(ctx, ir),
+        rodahdrs,
     };
     g.gen();
     let frame_bytes = g.frame_bytes;
@@ -3701,6 +3743,8 @@ pub fn compile_aarch64_entry(
 ) -> LResult<(ObjectFile, CompileStats)> {
     let (live, bss_size) = crate::x64::reachable_fns(ctx, module, entry_name)?;
     let entry_idx = crate::x64::live_name_index(ctx, module, entry_name);
+    let (hdr_list, hdr_map) = crate::x64::rodahdr_scan(module, &live);
+    let hdr_map_ref = &hdr_map;
     let mut enc = Enc::new();
     let mut uses_alloc = bss_size > 0;
     let mut per_fn: Vec<FnStats> = (0..module.entries.len()).map(|_| FnStats::default()).collect();
@@ -3708,7 +3752,7 @@ pub fn compile_aarch64_entry(
     if threads <= 1 {
         for &i in &live {
             let e = &module.entries[i];
-            let (st, ua) = encode_one_a64(ctx, module, i, e, &mut enc, os, allow_simd);
+            let (st, ua) = encode_one_a64(ctx, module, i, e, &mut enc, os, allow_simd, &hdr_map);
             uses_alloc |= ua;
             per_fn[i] = st;
         }
@@ -3733,7 +3777,7 @@ pub fn compile_aarch64_entry(
                     let mut ua_any = false;
                     for &i in part {
                         let e = &module.entries[i];
-                        let (st, ua) = encode_one_a64(ctx, module, i, e, &mut enc, os, allow_simd);
+                        let (st, ua) = encode_one_a64(ctx, module, i, e, &mut enc, os, allow_simd, hdr_map_ref);
                         ua_any |= ua;
                         stats.push((i, st));
                     }
@@ -3870,6 +3914,9 @@ pub fn compile_aarch64_entry(
             syms.insert(format!("__const_{}", ctx.sym_name(ci.name)), SymVal::Rodata(off));
         }
     }
+    for (n, (_k, sym)) in hdr_list.iter().enumerate() {
+        syms.insert(sym.clone(), SymVal::Bss((n as u64) * 16));
+    }
     let stats = CompileStats { per_fn, rodata_bytes: rodata.len() };
     let entry_sym = match os {
         A64Os::Linux => "_start".to_string(),
@@ -3887,7 +3934,7 @@ pub fn compile_aarch64_entry(
             syms,
             fixups,
             rodata,
-            bss_size: 0,
+            bss_size: (hdr_list.len() as u64) * 16,
             entry: entry_sym,
             entry_fn,
         },

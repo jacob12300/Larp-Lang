@@ -1,0 +1,11 @@
+;; CI smoke: heap allocation (mmap on Linux, VirtualAlloc on
+;; Windows) via a 1000-element SoA, written then read back.
+(type cell (v i64) (w i64))
+(fn main [] i32
+  (let [n (as 1000 u32) t (soa n cell)]
+    (do
+      (for i n (set (get (t i) v) (as i i64)))
+      (set (get (t 999) w) (as 55 i64))
+      (if (= (get (t 999) v) (as 999 i64))
+          (if (= (get (t 999) w) (as 55 i64)) 0 2)
+          1))))

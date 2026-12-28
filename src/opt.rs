@@ -92,6 +92,7 @@ fn fn_checksum(f: &IrFn) -> u64 {
             Op::Trap => 28,
             Op::Syscall { .. } => 29,
             Op::RodataAddr { .. } => 30,
+            Op::RodataSlice { .. } => 31,
         }
     }
     let mut h: u64 = 0xcbf1_9e48_4c22_3251;
@@ -612,7 +613,8 @@ fn is_pure_gvn(op: &Op) -> bool {
         | Op::ConstI(_)
         | Op::ConstF(_)
         | Op::ConstBool(_)
-        | Op::RodataAddr { .. } => true,
+        | Op::RodataAddr { .. }
+        | Op::RodataSlice { .. } => true,
         _ => false,
     }
 }
@@ -642,6 +644,7 @@ enum KeyKind {
     ConstBool(bool),
     IndexLd(ValId, ValId, Option<ValId>),
     RodataAddr(String, u64),
+    RodataSlice(String, u64, u64),
 }
 
 type GvnKey = (TypeId, KeyKind);
@@ -667,6 +670,7 @@ fn key_of(op: &Op, ty: TypeId) -> Option<GvnKey> {
         Op::ConstBool(x) => KeyKind::ConstBool(*x),
         Op::IndexLd { base, idx, len } => KeyKind::IndexLd(*base, *idx, *len),
         Op::RodataAddr { name, byte_off } => KeyKind::RodataAddr(name.clone(), *byte_off),
+        Op::RodataSlice { name, byte_off, len_elems } => KeyKind::RodataSlice(name.clone(), *byte_off, *len_elems),
         _ => return None,
     };
     Some((ty, k))

@@ -1,0 +1,2 @@
+;; CI smoke: trapping signed overflow must exit NON-zero (101).
+(fn main [] i32 (+ (as 2147483647 i32) (as 1 i32)))

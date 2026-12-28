@@ -1,0 +1,39 @@
+;; examples/bench_step.lrp — M7 benchmark: 2M-particle float SoA
+;; step loop. All inputs are exact binary fractions, so per-element
+;; results are bit-identical in every build; the printed f64
+;; checksum (scaled by 32 to an exact integer) must match across
+;; larp --opt, larp --no-opt and --emit=c + gcc -O2.
+(import "../lib/sys_linux.lrp")
+
+(type part (x f32) (y f32) (vx f32) (vy f32))
+
+(fn step [(n u32) (~p (soa n part)) (v (soa n part)) (dt f32)] ()
+  (for i n (do (set (get (p i) x) (+ (get (p i) x) (* (get (v i) x) dt)))
+               (set (get (p i) y) (+ (get (p i) y) (* (get (v i) y) dt))))))
+
+(fn print-i64 [(~s Sys) (v i64)] ()
+  (let [w v pow (as 1 i64) neg (as 0 i64)]
+    (do
+      (when (< w (as 0 i64))
+        (do (set neg 1) (set w (- (as 0 i64) w))))
+      (when (= neg 1) (do (sys-stdout-write ~s (slice [(as 45 u8)])) ()))
+      (for i 18 (when (>= w (* pow (as 10 i64))) (set pow (* pow (as 10 i64)))))
+      (for i 19 (when (> pow (as 0 i64))
+                  (do (sys-stdout-write ~s (slice [(+ (as 48 u8) (as (/ w pow) u8))]))
+                      (set w (- w (* (/ w pow) pow)))
+                      (set pow (/ pow (as 10 i64)))))))))
+
+(fn main [] i32
+  (let [s (Sys 0) n (as 2000000 u32) p (soa n part) v (soa n part) acc (as 0.0 f64)]
+    (do
+      (for i n (do
+                 (set (get (p i) x) (* (as (and (as i i64) (as 1023 i64)) f32) (as 0.25 f32)))
+                 (set (get (p i) y) (* (as (and (as i i64) (as 511 i64)) f32) (as 0.5 f32)))
+                 (set (get (v i) x) (* (as (and (as i i64) (as 7 i64)) f32) (as 0.125 f32)))
+                 (set (get (v i) y) (* (as (and (as i i64) (as 3 i64)) f32) (as 0.25 f32)))))
+      (for k 25 (step n ~p v (as 0.25 f32)))
+      (for i n (set acc (+ acc (+ (as (get (p i) x) f64) (as (get (p i) y) f64)))))
+      (let [total (as (* acc (as 32.0 f64)) i64)]
+        (do (print-i64 ~s total)
+            (sys-stdout-write ~s (slice [(as 10 u8)]))
+            0)))))

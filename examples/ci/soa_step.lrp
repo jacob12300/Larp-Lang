@@ -1,0 +1,18 @@
+;; CI smoke: float SoA step loop (SIMD on x86-64/AArch64 where
+;; supported) with exact-value checks. All constants are exact in
+;; binary floating point, so == comparisons are deterministic.
+(type part (x f32) (y f32))
+(fn step [(n u32) (~p (soa n part)) (v (soa n part)) (dt f32)] ()
+  (for i n (do (set (get (p i) x) (+ (get (p i) x) (* (get (v i) x) dt)))
+               (set (get (p i) y) (+ (get (p i) y) (* (get (v i) y) dt))))))
+(fn main [] i32
+  (let [n (as 3 u32) p (soa n part) v (soa n part)]
+    (set (get (p 0) x) 1.0) (set (get (p 0) y) 2.0)
+    (set (get (p 1) x) 0.5) (set (get (p 1) y) -1.0)
+    (set (get (p 2) x) 4.0) (set (get (p 2) y) 0.25)
+    (set (get (v 0) x) 2.0) (set (get (v 0) y) 4.0)
+    (set (get (v 1) x) 1.0) (set (get (v 1) y) 2.0)
+    (set (get (v 2) x) -8.0) (set (get (v 2) y) 1.0)
+    (step n ~p v 0.5)
+    (if (= (get (p 0) x) 2.0) (if (= (get (p 0) y) 4.0) (if (= (get (p 1) x) 1.0)
+      (if (= (get (p 1) y) 0.0) (if (= (get (p 2) x) 0.0) (if (= (get (p 2) y) 0.75) 0 6) 5) 4) 3) 2) 1)))
