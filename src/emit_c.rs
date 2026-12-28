@@ -763,6 +763,16 @@ impl<'a> Emitter<'a> {
         };
         let _ = e;
         match &ins.op {
+            Op::RodataAddr { name, byte_off } => {
+                if let Some(d) = res_decl(self, ir, ins) {
+                    let nm = format!("larp_{}", sanitize(name));
+                    if *byte_off > 0 {
+                        self.line(&format!("{} = (uint64_t)(const void*){} + {}ull;", d, nm, byte_off));
+                    } else {
+                        self.line(&format!("{} = (uint64_t)(const void*){};", d, nm));
+                    }
+                }
+            }
             Op::ConstI(v) => {
                 if let Some(d) = res_decl(self, ir, ins) {
                     let ty = self.val_ty(ir, ins.res.unwrap());
@@ -1075,7 +1085,17 @@ impl<'a> Emitter<'a> {
                         AddrPlace::Slot(s) => {
                             let si = &ir.slots[*s as usize];
                             let nm = self.slot_name(*s as usize, si);
-                            if si.mode == Mode::Mut {
+                            let rty = self.val_ty(ir, ins.res.unwrap());
+                            let slice_elem = match &self.ctx.types[rty.0 as usize] {
+                                TypeInfo::Slice { elem } => Some(*elem),
+                                _ => None,
+                            };
+                            if let Some(elem) = slice_elem {
+                                // Slice header temp slot ([data, len] words):
+                                // materialise the by-value slice struct.
+                                let et = self.cty(elem);
+                                self.line(&format!("{} = ({} ){{ ({}*)(uintptr_t){}[0], {}[1] }};", d, self.cty(rty), et, nm, nm));
+                            } else if si.mode == Mode::Mut {
                                 self.line(&format!("{} = (void*){};", d, nm));
                             } else {
                                 self.line(&format!("{} = (void*)&{};", d, nm));

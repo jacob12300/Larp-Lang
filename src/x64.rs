@@ -2317,6 +2317,22 @@ impl<'a> FnGen<'a> {
                 }
             }
             Op::Slice { base, off, len } => self.gen_slice(*base, *off, *len, ins.res),
+            Op::RodataAddr { name, byte_off } => {
+                if let Some(r) = ins.res {
+                    let d = self.res_work_gpr(r);
+                    let sym = format!("__const_{}", name);
+                    lea(self.enc, d, &Mem::Rip(sym));
+                    // No scratch register: RCX/RAX may hold live
+                    // operands (cf. the gen_slice len spill).
+                    let mut off = *byte_off;
+                    while off > 0 {
+                        let step = off.min(0x3fff_ffff);
+                        alu_r_imm32(self.enc, 0, d, step as i32);
+                        off -= step;
+                    }
+                    self.finish_gpr(r, d);
+                }
+            }
             Op::Alloc { ty, len } => self.gen_alloc(*ty, *len, ins.res),
             Op::Addr { place } => self.gen_addr(place, ins.res),
             Op::Call { target, args } => self.gen_call(*target, args, ins.res),
@@ -4492,14 +4508,23 @@ pub fn compile_native_entry(
     syms.insert("__f63_32".to_string(), SymVal::Rodata(f32_off));
 
     // Serialize fixed-array constants (e.g. sin-lut) into rodata so their
-    // bytes are present verbatim in the ELF64 image.
+    // bytes are present verbatim in the ELF64 image. Identical blobs
+    // (synthetic literal consts) share one copy.
+    let mut seen_blobs: std::collections::HashMap<Vec<u8>, u64> = Default::default();
     for ci in &module.consts {
         if let Some(bytes) = serialize_const_array(ctx, ci) {
-            while rodata.len() % 8 != 0 {
-                rodata.push(0);
-            }
-            let off = rodata.len() as u64;
-            rodata.extend_from_slice(&bytes);
+            let off = match seen_blobs.get(&bytes) {
+                Some(&o) => o,
+                None => {
+                    while rodata.len() % 8 != 0 {
+                        rodata.push(0);
+                    }
+                    let off = rodata.len() as u64;
+                    rodata.extend_from_slice(&bytes);
+                    seen_blobs.insert(bytes, off);
+                    off
+                }
+            };
             syms.insert(format!("__const_{}", ctx.sym_name(ci.name)), SymVal::Rodata(off));
         }
     }

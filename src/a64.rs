@@ -2004,6 +2004,17 @@ impl<'a> FnGenA<'a> {
                 }
             }
             Op::Slice { base, off, len } => self.gen_slice(*base, *off, *len, ins.res),
+            Op::RodataAddr { name, byte_off } => {
+                if let Some(r) = ins.res {
+                    let d = self.res_work_gpr(r);
+                    let sym = format!("__const_{}", name);
+                    self.enc.adrp_load_add(d, &sym);
+                    if *byte_off > 0 {
+                        add_imm(self.enc, d, d, *byte_off as i64);
+                    }
+                    self.finish_gpr(r, d);
+                }
+            }
             Op::Alloc { ty, len } => self.gen_alloc(*ty, *len, ins.res),
             Op::Addr { place } => self.gen_addr(place, ins.res),
             Op::Call { target, args } => self.gen_call(*target, args, ins.res),
@@ -3841,13 +3852,21 @@ pub fn compile_aarch64_entry(
     let f32_off = rodata.len() as u64;
     rodata.extend_from_slice(&(9223372036854775808f32).to_bits().to_le_bytes());
     syms.insert("__f63_32".to_string(), SymVal::Rodata(f32_off));
+    let mut seen_blobs: std::collections::HashMap<Vec<u8>, u64> = Default::default();
     for ci in &module.consts {
         if let Some(bytes) = crate::x64::serialize_const_array(ctx, ci) {
-            while rodata.len() % 8 != 0 {
-                rodata.push(0);
-            }
-            let off = rodata.len() as u64;
-            rodata.extend_from_slice(&bytes);
+            let off = match seen_blobs.get(&bytes) {
+                Some(&o) => o,
+                None => {
+                    while rodata.len() % 8 != 0 {
+                        rodata.push(0);
+                    }
+                    let off = rodata.len() as u64;
+                    rodata.extend_from_slice(&bytes);
+                    seen_blobs.insert(bytes, off);
+                    off
+                }
+            };
             syms.insert(format!("__const_{}", ctx.sym_name(ci.name)), SymVal::Rodata(off));
         }
     }

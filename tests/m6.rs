@@ -521,3 +521,161 @@ fn demo_end_to_end() {
     assert_eq!(status_code(&o), 0, "demo emit-C failed:\n{}", text(&o));
     assert_eq!(String::from_utf8_lossy(&o.stdout), "core_demo ok\n", "demo emit-C stdout");
 }
+
+// ---------------------------------------------------------------------------
+// M6.1: slice-escape soundness (E025) + .rodata constant slices.
+// A slice of a named local fixed array (or of a constant array,
+// whose header is a frame temp) is second-class: returning it or
+// storing it where it outlives the frame is E025. Constant slice
+// literals that stay local live in .rodata with a stack header —
+// no heap allocation, no loop leak, freestanding-safe.
+// ---------------------------------------------------------------------------
+
+fn check_rejected(src: &str, code: &str) {
+    let srcp = write_src(src);
+    let o = larp().arg("check").arg(&srcp).output().unwrap();
+    let _ = std::fs::remove_file(&srcp);
+    assert_ne!(o.status.code(), Some(0), "rejected program accepted:\n{}\n{}", text(&o), src);
+    let both = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(both.contains(code), "expected {} in:\n{}", code, both);
+}
+
+#[test]
+fn escape_local_slice_rejected() {
+    // Returning a slice of a named local fixed array: the backing
+    // store dies with the frame.
+    check_rejected(
+        r#"
+(fn bad [] [i32]
+  (let [a [(as 3 i32) (as 4 i32)]]
+    (slice a)))
+(fn main [] i32 (as (len (bad)) i32))
+"#,
+        "E025",
+    );
+    // Storing it into a returned aggregate escapes the same way.
+    check_rejected(
+        r#"
+(type Wrap (data [i32]))
+(fn bad [] Wrap
+  (let [a [(as 3 i32) (as 4 i32)]]
+    (Wrap (slice a))))
+(fn main [] i32 (as (len (get (bad) data)) i32))
+"#,
+        "E025",
+    );
+    // Mutating a constant-array slice writes into .rodata.
+    check_rejected(
+        r#"
+(fn main [] i32
+  (let [s (slice [(as 7 i32) (as 8 i32)])]
+    (do (set (s 0) 9)
+        (s 0))))
+"#,
+        "E025",
+    );
+}
+
+#[test]
+fn rodata_const_slice_loop() {
+    // (slice [7 8]) plus a subslice inside a 100k loop: correct in
+    // every mode, and the constant bytes are in the ELF image.
+    let src = r#"
+(fn main [] i32
+  (let [acc (as 0 i32)]
+    (do
+      (for i 100000
+        (do
+          (let [s (slice [(as 7 i32) (as 8 i32)])]
+            (set acc (+ acc (s 0))))
+          (set acc (+ acc ((subslice [(as 7 i32) (as 8 i32)] 1 1) 0)))))
+      (if (= acc 1500000) 40 99))))
+"#;
+    run_modes(src, 40);
+    let srcp = write_src(src);
+    let (binp, bytes) = build_native_path(&srcp, &[]);
+    assert!(
+        bytes.windows(8).any(|w| w == [7, 0, 0, 0, 8, 0, 0, 0]),
+        "constant slice bytes missing from ELF rodata"
+    );
+    let _ = std::fs::remove_file(&binp);
+    let _ = std::fs::remove_file(&srcp);
+}
+
+#[test]
+fn rodata_const_slice_no_growth() {
+    // 20M iterations constructing `(slice [7 8])`: under the old
+    // hidden-Alloc lowering this bump-allocated ~320MB. Peak RSS
+    // must stay flat (the data is .rodata; the header is a stack
+    // temp rewritten in place).
+    let src = r#"
+(fn main [] i32
+  (let [acc (as 0 i64)]
+    (do
+      (for i 20000000
+        (let [s (slice [(as 7 i32) (as 8 i32)])]
+          (set acc (+ acc (as (s 0) i64)))))
+      (if (= acc 140000000) 40 99))))
+"#;
+    let srcp = write_src(src);
+    let (binp, _) = build_native_path(&srcp, &[]);
+    let mut child = Command::new(&binp).spawn().unwrap();
+    let mut peak_kib: u64 = 0;
+    loop {
+        if let Ok(st) = std::fs::read_to_string(format!("/proc/{}/status", child.id())) {
+            for line in st.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    let num = rest.trim().trim_end_matches("kB").trim();
+                    if let Ok(k) = num.parse::<u64>() {
+                        peak_kib = peak_kib.max(k);
+                    }
+                }
+            }
+        }
+        match child.try_wait().unwrap() {
+            Some(st) => {
+                assert_eq!(st.code(), Some(40), "loop program result wrong");
+                break;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+    assert!(
+        peak_kib < 32 * 1024,
+        "peak RSS {} KiB over 20M const-slice iterations suggests heap growth",
+        peak_kib
+    );
+    let _ = std::fs::remove_file(&binp);
+    let _ = std::fs::remove_file(&srcp);
+}
+
+#[test]
+fn rodata_const_slice_freestanding() {
+    // No allocator is linked in freestanding mode: constant slices
+    // must not reference the allocation stub at all.
+    let src = r#"
+(fn kernel [] i32
+  (let [acc (as 0 i32)]
+    (do
+      (for i 100000
+        (do
+          (let [s (slice [(as 7 i32) (as 8 i32)])]
+            (set acc (+ acc (s 0))))
+          (set acc (+ acc ((subslice [(as 7 i32) (as 8 i32)] 1 1) 0)))))
+      (if (= acc 1500000) 40 99))))
+"#;
+    let srcp = write_src(src);
+    for extra in [&["--opt"][..], &["--no-opt"][..]] {
+        let mut args: Vec<&str> = extra.to_vec();
+        args.push("--freestanding");
+        let (binp, _) = build_native_path(&srcp, &args);
+        let (code, _) = exec_bin(&binp);
+        assert_eq!(code, 40, "freestanding {:?} mismatch", extra);
+        let _ = std::fs::remove_file(&binp);
+    }
+    let _ = std::fs::remove_file(&srcp);
+}

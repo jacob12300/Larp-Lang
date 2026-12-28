@@ -58,6 +58,10 @@ pub enum Op {
     Payload { sum: ValId, variant: u32 },
     Len { base: ValId },
     Slice { base: ValId, off: Option<ValId>, len: ValId },
+    /// Address (usize) of a read-only constant array blob named in
+    /// `name` (a module const), plus `byte_off`. Pure: no allocation,
+    /// no memory access — safe to hoist/deduplicate.
+    RodataAddr { name: String, byte_off: u64 },
     Alloc { ty: TypeId, len: ValId },
     Addr { place: AddrPlace },
     Bswap { a: ValId, ty: TypeId },
@@ -123,6 +127,7 @@ impl Op {
         match self {
             Op::Copy(a) | Op::Cast { a, .. } | Op::Bswap { a, .. } => f(*a),
             Op::Load(_) | Op::ConstI(_) | Op::ConstF(_) | Op::ConstBool(_) | Op::Fence | Op::Trap => {}
+            Op::RodataAddr { .. } => {}
             Op::Syscall { nr, args } => {
                 f(*nr);
                 for a in args {
@@ -232,6 +237,7 @@ impl Op {
                 v.push(*len);
                 v
             }
+            Op::RodataAddr { .. } => Vec::new(),
             Op::Alloc { len, .. } => vec![*len],
             Op::Addr { place } => match place {
                 AddrPlace::Slot(_) => Vec::new(),
