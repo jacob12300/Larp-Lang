@@ -52,6 +52,11 @@ pub enum Op {
     BitSt { obj: ValId, bit_off: u64, bits: u32, val: ValId, ty: TypeId },
     IndexLd { base: ValId, idx: ValId, len: Option<ValId> },
     IndexSt { base: ValId, idx: ValId, len: Option<ValId>, val: ValId },
+    /// Projected SoA column load/store (M8): a single scalar field
+    /// of a struct element, loaded/stored directly from its column
+    /// without materialising the whole element.
+    ColLd { base: ValId, idx: ValId, len: Option<ValId>, col: u32 },
+    ColSt { base: ValId, idx: ValId, len: Option<ValId>, col: u32, val: ValId },
     MakeStruct { ty: TypeId, vals: Vec<ValId> },
     MakeSum { ty: TypeId, variant: u32, payload: Option<ValId> },
     Untag { sum: ValId },
@@ -174,6 +179,21 @@ impl Op {
                     f(*l);
                 }
             }
+            Op::ColLd { base, idx, len, .. } => {
+                f(*base);
+                f(*idx);
+                if let Some(l) = len {
+                    f(*l);
+                }
+            }
+            Op::ColSt { base, idx, len, val, .. } => {
+                f(*base);
+                f(*idx);
+                f(*val);
+                if let Some(l) = len {
+                    f(*l);
+                }
+            }
             Op::MakeStruct { vals, .. } => {
                 for v in vals {
                     f(*v);
@@ -231,6 +251,16 @@ impl Op {
                 if let Some(l) = len { v.push(*l); }
                 v
             }
+            Op::ColLd { base, idx, len, .. } => {
+                let mut v = vec![*base, *idx];
+                if let Some(l) = len { v.push(*l); }
+                v
+            }
+            Op::ColSt { base, idx, len, val, .. } => {
+                let mut v = vec![*base, *idx, *val];
+                if let Some(l) = len { v.push(*l); }
+                v
+            }
             Op::MakeStruct { vals, .. } => vals.clone(),
             Op::MakeSum { payload, .. } => payload.iter().copied().collect(),
             Op::Untag { sum } => vec![*sum],
@@ -255,9 +285,9 @@ impl Op {
         // Trapping ALU ops and bounds-checked loads must execute even
         // when their result is dead, or optimizers that drop the use
         // (folding, DCE) would silently remove the trap.
-        matches!(self, Op::Store(..) | Op::IndexSt { .. } | Op::Call { .. } | Op::Fence | Op::Trap | Op::Syscall { .. } | Op::Alloc { .. } | Op::Addr { .. })
+        matches!(self, Op::Store(..) | Op::IndexSt { .. } | Op::ColSt { .. } | Op::Call { .. } | Op::Fence | Op::Trap | Op::Syscall { .. } | Op::Alloc { .. } | Op::Addr { .. })
             || matches!(self, Op::Alu { op: AluOp::Add | AluOp::Sub | AluOp::Mul | AluOp::Div, .. })
-            || matches!(self, Op::IndexLd { len: Some(_), .. })
+            || matches!(self, Op::IndexLd { len: Some(_), .. } | Op::ColLd { len: Some(_), .. })
     }
 }
 

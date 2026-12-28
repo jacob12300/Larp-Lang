@@ -1958,7 +1958,37 @@ impl<'a> FnCheck<'a> {
         }
         t
     }
+    /// M8 SoA projection: if `base_ty` is a SoA whose element is
+    /// `sty` and field `field` (absolute index, pads included) is a
+    /// scalar leaf, returns (column index among non-pad fields,
+    /// field type). Such loads/stores touch exactly one column.
+    fn soa_proj(&self, base_ty: TypeId, sty: TypeId, field: u32) -> Option<(u32, TypeId)> {
+        match &self.ctx.types[base_ty.0 as usize] {
+            TypeInfo::Soa { elem, .. } if *elem == sty => {}
+            _ => return None,
+        }
+        let st = struct_info(self.ctx, sty)?;
+        let f = st.fields.get(field as usize)?;
+        if f.pad || scalar_of(self.ctx, f.ty).is_none() {
+            return None;
+        }
+        let col = st.fields[..field as usize].iter().filter(|x| !x.pad).count() as u32;
+        Some((col, f.ty))
+    }
     fn load_path(&mut self, slot: u32, path: &[PElem]) -> LResult<SVal> {
+        // M8: (get (arr i) f) with scalar f on a SoA-of-structs root
+        // loads exactly that column — no element materialisation.
+        if path.len() == 2 {
+            if let (PElem::Index { idx, len, elem }, PElem::Field { field, sty }) = (&path[0], &path[1]) {
+                if elem == sty {
+                    let rty = self.local_by_slot(slot).map(|l| l.ty).unwrap_or_else(|| self.slot_ty(slot));
+                    if let Some((col, fty)) = self.soa_proj(rty, *sty, *field) {
+                        let base = self.load_slot(slot, rty);
+                        return Ok(self.val(Op::ColLd { base, idx: *idx, len: *len, col }, fty));
+                    }
+                }
+            }
+        }
         let rty = self.local_by_slot(slot).map(|l| l.ty).unwrap_or_else(|| self.slot_ty(slot));
         let mut v = self.load_slot(slot, rty);
         let mut cur = rty;
@@ -2010,6 +2040,16 @@ impl<'a> FnCheck<'a> {
                 } else {
                     let rty = self.local_by_slot(slot).map(|l| l.ty).unwrap_or_else(|| self.slot_ty(slot));
                     let base = self.load_slot(slot, rty);
+                    // M8: storing one scalar field of a SoA element
+                    // is a single column store — no elem load/copy-back.
+                    if path.len() == 2 {
+                        if let PElem::Field { field, sty } = &path[1] {
+                            if let Some((col, _)) = self.soa_proj(rty, *sty, *field) {
+                                self.stmt_op(Op::ColSt { base, idx: *idx, len: *len, col, val });
+                                return Ok(());
+                            }
+                        }
+                    }
                     let elem_v = self.val(Op::IndexLd { base, idx: *idx, len: *len }, *elem);
                     let ts = self.tmp_slot(*elem);
                     self.stmt_op(Op::Store(ts, elem_v));
@@ -2761,6 +2801,43 @@ impl<'a> FnCheck<'a> {
                         return Ok((r, nonpad[pos].ty));
                     }
                 }
+            }
+        }
+        // M8: (get (arr i) f) over a SoA of structs loads exactly one
+        // column. The base form is evaluated once, exactly as
+        // index_expr would; a non-projectable index form continues
+        // with the same IndexLd + field load index_expr produces.
+        let idx_form: Option<(SexpId, SexpId)> = match self.ctx.kind(es[1]) {
+            SexpKind::List(es1) if es1.len() == 2 => Some((es1[0], es1[1])),
+            _ => None,
+        };
+        if let Some((bf, idxf)) = idx_form {
+            let index_local = self.ctx.sym_of(bf).and_then(|s| self.lookup(s)).map_or(false, |l| {
+                matches!(self.ctx.types[l.ty.0 as usize], TypeInfo::Soa { .. } | TypeInfo::Aos { .. } | TypeInfo::Fixed { .. } | TypeInfo::Slice { .. })
+            });
+            let base_is_list = matches!(self.ctx.kind(bf), SexpKind::List(_));
+            if index_local || base_is_list {
+                let (bv, bt) = self.expr(bf, None)?;
+                if !matches!(self.ctx.types[bt.0 as usize], TypeInfo::Soa { .. } | TypeInfo::Aos { .. } | TypeInfo::Fixed { .. } | TypeInfo::Slice { .. }) {
+                    return Err(err("E015", span, "type", "expression is not callable".to_string()));
+                }
+                if let TypeInfo::Soa { elem, .. } = self.ctx.types[bt.0 as usize].clone() {
+                    if let Some(st) = struct_info(self.ctx, elem) {
+                        if let Some(fidx) = st.fields.iter().position(|f| !f.pad && f.name == fname) {
+                            if let Some((col, fty)) = self.soa_proj(bt, elem, fidx as u32) {
+                                let (idx, len, _) = self.bounds_for(bf, bv, bt, idxf)?;
+                                return Ok((self.val(Op::ColLd { base: bv, idx, len, col }, fty), fty));
+                            }
+                        }
+                    }
+                }
+                let elem = elem_of(self.ctx, bt, span)?;
+                let (idx, len, _) = self.bounds_for(bf, bv, bt, idxf)?;
+                let v = self.val(Op::IndexLd { base: bv, idx, len }, elem);
+                let st = struct_info(self.ctx, elem).cloned().ok_or_else(|| err("E017", span, "shape", format!("field access on {}", ty_name(self.ctx, elem))))?;
+                let fidx = st.fields.iter().position(|f| !f.pad && f.name == fname)
+                    .ok_or_else(|| err("E010", span, "undefined", format!("no field {} on {}", self.ctx.sym_name(fname), ty_name(self.ctx, elem))))?;
+                return self.field_ld(v, elem, fidx as u32);
             }
         }
         let (v, ty) = self.expr(es[1], None)?;

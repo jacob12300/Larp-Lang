@@ -850,6 +850,10 @@ struct FnGenA<'a> {
     frame_bytes: i32,
     transparent: crate::fxhash::FxHashMap<ValId, u32>,
     slice_ptrvals: crate::fxhash::FxHashSet<ValId>,
+    flags_only: crate::fxhash::FxHashSet<ValId>,
+    preserve_flags: crate::fxhash::FxHashSet<ValId>,
+    sel_fuse: crate::fxhash::FxHashMap<ValId, (CmpOp, bool)>,
+    bounds_seen: crate::fxhash::FxHashSet<(u32, u32)>,
     rodahdrs: &'a std::collections::HashMap<(String, u64, u64), String>,
 }
 
@@ -1371,6 +1375,26 @@ impl<'a> FnGenA<'a> {
         self.load_gpr(bv, S1);
         ld_x(self.enc, S1, S1, (8 + 8 * ci) as i32);
         match col {
+            ColKind::Packed(bits) if matches!(bits, 8 | 16 | 32 | 64) => {
+                // Byte-aligned column: a direct scaled load replaces
+                // the bit-offset extraction below. S1 holds colptr.
+                let d = if let Src::Gpr(g) = out { g } else { S2 };
+                self.load_gpr(self.val_var(idx), S2);
+                let sh = (bits / 8).trailing_zeros();
+                if sh > 0 {
+                    lsl_imm(self.enc, S2, S2, sh);
+                }
+                add_rr(self.enc, S2, S2, S1);
+                match bits {
+                    8 => ld_b(self.enc, d, S2, 0),
+                    16 => ld_h(self.enc, d, S2, 0),
+                    32 => ld_w(self.enc, d, S2, 0),
+                    _ => ld_x(self.enc, d, S2, 0),
+                }
+                if si.signed && bits < 64 {
+                    clean_bits(self.enc, d, bits, true);
+                }
+            }
             ColKind::Packed(bits) => {
                 // Compute into S1, park colptr/bitpos on the stack;
                 // copy to the destination register at the end.
@@ -1463,6 +1487,25 @@ impl<'a> FnGenA<'a> {
     /// [sp+32]=tmp.
     fn col_store_tmp(&mut self, bv: usize, ci: usize, col: ColKind, si: &ScalarInfo, idx: ValId) {
         match col {
+            ColKind::Packed(bits) if matches!(bits, 8 | 16 | 32 | 64) => {
+                // Byte-aligned column: a direct scaled store of the
+                // value temp's low bits/8 bytes.
+                self.load_gpr(bv, S1);
+                ld_x(self.enc, S1, S1, (8 + 8 * ci) as i32);
+                self.load_gpr(self.val_var(idx), S2);
+                let sh = (bits / 8).trailing_zeros();
+                if sh > 0 {
+                    lsl_imm(self.enc, S2, S2, sh);
+                }
+                add_rr(self.enc, S2, S2, S1);
+                ld_x(self.enc, S1, SP, 16);
+                match bits {
+                    8 => st_b(self.enc, S1, S2, 0),
+                    16 => st_h(self.enc, S1, S2, 0),
+                    32 => st_w(self.enc, S1, S2, 0),
+                    _ => st_x(self.enc, S1, S2, 0),
+                }
+            }
             ColKind::Packed(bits) => {
                 // colptr -> [sp]
                 self.load_gpr(bv, S1);
@@ -1500,6 +1543,43 @@ impl<'a> FnGenA<'a> {
                 orr_rr(self.enc, S1, S1, S2);
                 ld_x(self.enc, S2, SP, 24);
                 st_x(self.enc, S1, S2, 0);
+                if bits > 57 {
+                    // A wide packed element may straddle into the
+                    // next word: bits2 = s + bits - 64 low bits of
+                    // the value land at [addr+8]. Frame slots: the
+                    // cleared word at [sp+32] and addr at [sp+24]
+                    // are dead after the store above.
+                    let done = self.enc.fresh_label();
+                    ld_x(self.enc, S1, SP, 8);
+                    ubfx(self.enc, S1, S1, 0, 3); // s
+                    cmp_imm(self.enc, S1, (64 - bits) as i64);
+                    self.enc.bcond(CC_LS, &done); // s <= 64-bits: no spill
+                    sub_imm(self.enc, S1, S1, (64 - bits) as i64); // bits2
+                    st_x(self.enc, S1, SP, 8); // park bits2 (bitpos dead)
+                    ld_x(self.enc, S1, SP, 24);
+                    add_imm(self.enc, S1, S1, 8);
+                    st_x(self.enc, S1, SP, 32); // park addr+8
+                    ld_x(self.enc, S1, SP, 8);
+                    mov_imm32z(self.enc, S2, 1);
+                    lsl_reg(self.enc, S2, S2, S1);
+                    sub_imm(self.enc, S2, S2, 1);
+                    mvn_rr(self.enc, S2, S2); // ~mask2
+                    ld_x(self.enc, S1, SP, 32);
+                    ld_x(self.enc, S1, S1, 0);
+                    and_rr(self.enc, S1, S1, S2);
+                    st_x(self.enc, S1, SP, 24); // park cleared w1 (addr dead)
+                    // shifted = val >> (bits - bits2)
+                    ld_x(self.enc, S1, SP, 8);
+                    mov_imm64(self.enc, S2, bits as u64);
+                    sub_rr(self.enc, S2, S2, S1);
+                    ld_x(self.enc, S1, SP, 16);
+                    lsr_reg(self.enc, S1, S1, S2);
+                    ld_x(self.enc, S2, SP, 24);
+                    orr_rr(self.enc, S1, S1, S2);
+                    ld_x(self.enc, S2, SP, 32);
+                    st_x(self.enc, S1, S2, 0);
+                    self.enc.mark(&done);
+                }
             }
             ColKind::Slot(bits) => {
                 // idx parked at [sp+8]; value masked in place at [sp+16].
@@ -1796,6 +1876,10 @@ impl<'a> FnGenA<'a> {
 
     fn gen_ins(&mut self, ins: &Ins) {
         match &ins.op {
+            Op::IndexSt { .. } | Op::FieldSt { .. } | Op::BitSt { .. } | Op::Call { .. } | Op::Syscall { .. } | Op::Addr { .. } => self.bounds_seen.clear(),
+            _ => {}
+        }
+        match &ins.op {
             Op::Syscall { nr, args } => self.gen_syscall(*nr, args, ins.res),
             Op::Trap => {
                 let s = self.tsym("overflow");
@@ -1935,7 +2019,13 @@ impl<'a> FnGenA<'a> {
                 }
             }
             Op::Alu { op, a, b } => self.gen_alu(*op, *a, *b, ins.res),
-            Op::Cmp { op, a, b } => self.gen_cmp(*op, *a, *b, ins.res),
+            Op::Cmp { op, a, b } => {
+                let (fo, pr) = match ins.res {
+                    Some(r) => (self.flags_only.contains(&r), self.preserve_flags.contains(&r)),
+                    None => (false, false),
+                };
+                self.gen_cmp(*op, *a, *b, ins.res, fo, pr);
+            }
             Op::Sel { c, a, b } => self.gen_sel(*c, *a, *b, ins.res),
             Op::FieldLd { obj, field } => self.gen_field_ld(*obj, *field, ins.res),
             Op::FieldSt { obj, field, val } => self.gen_field_st(*obj, *field, *val, ins.res),
@@ -1961,6 +2051,8 @@ impl<'a> FnGenA<'a> {
             }
             Op::IndexLd { base, idx, len } => self.gen_index_ld(*base, *idx, *len, ins.res),
             Op::IndexSt { base, idx, len, val } => self.gen_index_st(*base, *idx, *len, *val),
+            Op::ColLd { base, idx, len, col } => self.gen_col_ld(*base, *idx, *len, *col, ins.res),
+            Op::ColSt { base, idx, len, col, val } => self.gen_col_st(*base, *idx, *len, *col, *val),
             Op::MakeStruct { ty, vals } => self.gen_make_struct(*ty, vals, ins.res),
             Op::MakeSum { ty, variant, payload } => self.gen_make_sum(*ty, *variant, *payload, ins.res),
             Op::Untag { sum } => {
@@ -2104,7 +2196,7 @@ impl<'a> FnGenA<'a> {
         self.finish_gpr(r, d);
     }
 
-    fn gen_cmp(&mut self, op: CmpOp, a: ValId, b: ValId, res: Option<ValId>) {
+    fn gen_cmp(&mut self, op: CmpOp, a: ValId, b: ValId, res: Option<ValId>, flags_only: bool, _preserve: bool) {
         let r = res.unwrap();
         let aty = self.var_ty(self.val_var(a));
         let si = scalar_of(self.ctx, aty).unwrap();
@@ -2149,9 +2241,32 @@ impl<'a> FnGenA<'a> {
                 (CmpOp::Eq, _) => CC_EQ,
                 (CmpOp::Ne, _) => CC_NE,
             };
+            if flags_only {
+                // The consumer (block-end Br) branches on these flags.
+                return;
+            }
             cset(self.enc, d, cc);
         }
         self.finish_gpr(r, d);
+    }
+
+    /// Adjacent-def Sel fusion (M8 Fix 3, see x64): condition code
+    /// for a Sel whose int Cmp immediately precedes it; the Cmp's
+    /// flags are live here.
+    fn sel_fuse_cc(&self, r: ValId) -> Option<u32> {
+        let (cop, signed) = self.sel_fuse.get(&r).copied()?;
+        Some(match (cop, signed) {
+            (CmpOp::Lt, true) => CC_LT,
+            (CmpOp::Lt, false) => CC_LO,
+            (CmpOp::Gt, true) => CC_GT,
+            (CmpOp::Gt, false) => CC_HI,
+            (CmpOp::Le, true) => CC_LE,
+            (CmpOp::Le, false) => CC_LS,
+            (CmpOp::Ge, true) => CC_GE,
+            (CmpOp::Ge, false) => CC_HS,
+            (CmpOp::Eq, _) => CC_EQ,
+            (CmpOp::Ne, _) => CC_NE,
+        })
     }
 
     fn gen_sel(&mut self, c: ValId, a: ValId, b: ValId, res: Option<ValId>) {
@@ -2166,19 +2281,32 @@ impl<'a> FnGenA<'a> {
             self.copy_agg_vars(self.val_var(b), rv);
             self.enc.mark(&skip);
         } else if scalar_of(self.ctx, ty).map_or(false, |s| s.float) {
-            self.load_xmm(self.val_var(a), VS1);
-            self.load_gpr(self.val_var(c), S1);
-            self.enc.cbnz(S1, &skip);
-            self.load_xmm(self.val_var(b), VS1);
+            if let Some(cc) = self.sel_fuse_cc(r) {
+                self.load_xmm(self.val_var(a), VS1);
+                self.enc.bcond(cc, &skip);
+                self.load_xmm(self.val_var(b), VS1);
+            } else {
+                self.load_xmm(self.val_var(a), VS1);
+                self.load_gpr(self.val_var(c), S1);
+                self.enc.cbnz(S1, &skip);
+                self.load_xmm(self.val_var(b), VS1);
+            }
             self.enc.mark(&skip);
             self.finish_xmm(r, VS1);
         } else {
             let d = self.res_work_gpr(r);
-            let cs = if d == S1 { S2 } else { S1 };
-            self.load_gpr(self.val_var(c), cs);
-            self.load_gpr(self.val_var(a), d);
-            self.enc.cbnz(cs, &skip);
-            self.load_gpr(self.val_var(b), d);
+            if let Some(cc) = self.sel_fuse_cc(r) {
+                // Flags from the fused comparison survive these loads.
+                self.load_gpr(self.val_var(a), d);
+                self.enc.bcond(cc, &skip);
+                self.load_gpr(self.val_var(b), d);
+            } else {
+                let cs = if d == S1 { S2 } else { S1 };
+                self.load_gpr(self.val_var(c), cs);
+                self.load_gpr(self.val_var(a), d);
+                self.enc.cbnz(cs, &skip);
+                self.load_gpr(self.val_var(b), d);
+            }
             self.enc.mark(&skip);
             self.finish_gpr(r, d);
         }
@@ -2576,17 +2704,77 @@ impl<'a> FnGenA<'a> {
         }
     }
 
+    /// Bounds trap check, deduplicated per block (see x64).
+    fn gen_bounds(&mut self, base: ValId, idx: ValId, len: Option<ValId>) {
+        if let Some(l) = len {
+            if self.bounds_seen.insert((base.0, idx.0)) {
+                self.load_gpr(self.val_var(idx), S1);
+                self.load_gpr(self.val_var(l), S2);
+                cmp_rr(self.enc, S1, S2);
+                self.enc.bcond(CC_HS, &self.tsym("bounds"));
+            }
+        }
+    }
+
+    /// Projected SoA column load (M8): one scalar field straight
+    /// from its column; no element home is touched.
+    fn gen_col_ld(&mut self, base: ValId, idx: ValId, len: Option<ValId>, col: u32, res: Option<ValId>) {
+        let r = res.unwrap();
+        self.gen_bounds(base, idx, len);
+        let bv = self.val_var(base);
+        let bty = self.var_ty(bv);
+        let (elem, tight) = match &self.ctx.types[bty.0 as usize] {
+            TypeInfo::Soa { elem, tight, .. } => (*elem, *tight),
+            _ => unreachable!("ColLd on non-SoA base"),
+        };
+        let cols = crate::x64::soa_columns(self.ctx, elem, tight);
+        let kind = cols[col as usize];
+        let fty = self.var_ty(self.val_var(r));
+        let si = scalar_of(self.ctx, fty).unwrap();
+        if si.float {
+            let xd = self.res_work_xmm(r);
+            self.col_load(bv, col as usize, kind, &si, idx, Src::Xmm(xd));
+            self.finish_xmm(r, xd);
+        } else {
+            let d = self.res_work_gpr(r);
+            self.col_load(bv, col as usize, kind, &si, idx, Src::Gpr(d));
+            self.finish_gpr(r, d);
+        }
+    }
+
+    /// Projected SoA column store (M8): mirrors the scalar-element
+    /// path of gen_index_st for one struct field's column.
+    fn gen_col_st(&mut self, base: ValId, idx: ValId, len: Option<ValId>, col: u32, val: ValId) {
+        self.gen_bounds(base, idx, len);
+        let bv = self.val_var(base);
+        let vv = self.val_var(val);
+        let bty = self.var_ty(bv);
+        let (elem, tight) = match &self.ctx.types[bty.0 as usize] {
+            TypeInfo::Soa { elem, tight, .. } => (*elem, *tight),
+            _ => unreachable!("ColSt on non-SoA base"),
+        };
+        let cols = crate::x64::soa_columns(self.ctx, elem, tight);
+        let kind = cols[col as usize];
+        let fty = self.ir.vals[val.0 as usize];
+        let si = scalar_of(self.ctx, fty).unwrap();
+        sub_imm(self.enc, SP, SP, 48);
+        if si.float {
+            self.load_xmm(vv, VS1);
+            st_d(self.enc, VS1, SP, 16);
+        } else {
+            self.load_gpr(vv, S1);
+            st_x(self.enc, S1, SP, 16);
+        }
+        self.col_store_tmp(bv, col as usize, kind, &si, idx);
+        add_imm(self.enc, SP, SP, 48);
+    }
+
     fn gen_index_ld(&mut self, base: ValId, idx: ValId, len: Option<ValId>, res: Option<ValId>) {
         let r = res.unwrap();
         let bv = self.val_var(base);
         let rv = self.val_var(r);
         let bty = self.var_ty(bv);
-        if let Some(l) = len {
-            self.load_gpr(self.val_var(idx), S1);
-            self.load_gpr(self.val_var(l), S2);
-            cmp_rr(self.enc, S1, S2);
-            self.enc.bcond(CC_HS, &self.tsym("bounds"));
-        }
+        self.gen_bounds(base, idx, len);
         match &self.ctx.types[bty.0 as usize] {
             TypeInfo::Soa { elem, tight, .. } => {
                 let cols = crate::x64::soa_columns(self.ctx, *elem, *tight);
@@ -2651,12 +2839,7 @@ impl<'a> FnGenA<'a> {
         let bv = self.val_var(base);
         let vv = self.val_var(val);
         let bty = self.var_ty(bv);
-        if let Some(l) = len {
-            self.load_gpr(self.val_var(idx), S1);
-            self.load_gpr(self.val_var(l), S2);
-            cmp_rr(self.enc, S1, S2);
-            self.enc.bcond(CC_HS, &self.tsym("bounds"));
-        }
+        self.gen_bounds(base, idx, len);
         match &self.ctx.types[bty.0 as usize] {
             TypeInfo::Soa { elem, tight, .. } => {
                 let cols = crate::x64::soa_columns(self.ctx, *elem, *tight);
@@ -3309,6 +3492,7 @@ impl<'a> FnGenA<'a> {
         self.prologue();
         for bi in 0..self.ir.blocks.len() {
             self.enc.mark(&format!("__fn{}_b{}", self.fidx, bi));
+            self.bounds_seen.clear();
             if let Some(plan) = simd_plans.get(&bi) {
                 self.simd_loops += 1;
                 self.gen_simd_entry(plan);
@@ -3323,11 +3507,46 @@ impl<'a> FnGenA<'a> {
                     self.enc.jmp(&l);
                 }
                 Some(Term::Br { cond, t, f }) => {
-                    self.load_gpr(self.val_var(*cond), S1);
                     let lt = format!("__fn{}_b{}", self.fidx, t);
-                    self.enc.cbnz(S1, &lt);
                     let lf = format!("__fn{}_b{}", self.fidx, f);
-                    self.enc.jmp(&lf);
+                    // Def-site fusion (M8 Fix 3, see x64): Cmp as this
+                    // block's last op leaves its flags live at the jump.
+                    let def: Option<(CmpOp, ValId, ValId)> = match self.ir.blocks[bi].ops.last() {
+                        Some(last) if last.res == Some(*cond) => match &last.op {
+                            Op::Cmp { op, a, b } => Some((*op, *a, *b)),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let mut fused = false;
+                    if let Some((cop, a, _b)) = def {
+                        let aty = self.var_ty(self.val_var(a));
+                        if let Some(si) = scalar_of(self.ctx, aty) {
+                            if !si.float {
+                                let signed = si.signed;
+                                let cc = match (cop, signed) {
+                                    (CmpOp::Lt, true) => CC_LT,
+                                    (CmpOp::Lt, false) => CC_LO,
+                                    (CmpOp::Gt, true) => CC_GT,
+                                    (CmpOp::Gt, false) => CC_HI,
+                                    (CmpOp::Le, true) => CC_LE,
+                                    (CmpOp::Le, false) => CC_LS,
+                                    (CmpOp::Ge, true) => CC_GE,
+                                    (CmpOp::Ge, false) => CC_HS,
+                                    (CmpOp::Eq, _) => CC_EQ,
+                                    (CmpOp::Ne, _) => CC_NE,
+                                };
+                                self.enc.bcond(cc, &lt);
+                                self.enc.jmp(&lf);
+                                fused = true;
+                            }
+                        }
+                    }
+                    if !fused {
+                        self.load_gpr(self.val_var(*cond), S1);
+                        self.enc.cbnz(S1, &lt);
+                        self.enc.jmp(&lf);
+                    }
                 }
                 Some(Term::Ret(v)) => {
                     self.emit_ret(*v);
@@ -3688,6 +3907,7 @@ fn encode_one_a64(ctx: &Ctx, module: &Module, i: usize, e: &FnInfo, enc: &mut En
     let calls = ir.blocks.iter().flat_map(|b| &b.ops).filter(|x| matches!(x.op, Op::Call { .. })).count();
     let traps = ir.blocks.iter().flat_map(|b| &b.ops).filter(|x| op_can_trap(&x.op)).count();
     enc.mark(&format!("__fn_{}", i));
+    let (flags_only, preserve_flags, sel_fuse) = crate::x64::cmp_fusion_maps(ctx, ir);
     let mut g = FnGenA {
         ctx,
         enc: &mut *enc,
@@ -3714,6 +3934,10 @@ fn encode_one_a64(ctx: &Ctx, module: &Module, i: usize, e: &FnInfo, enc: &mut En
         frame_bytes: 0,
         transparent: crate::x64::transparent_loads(ir),
         slice_ptrvals: crate::x64::slice_ptrvals(ctx, ir),
+        flags_only,
+        preserve_flags,
+        sel_fuse,
+        bounds_seen: crate::fxhash::FxHashSet::default(),
         rodahdrs,
     };
     g.gen();

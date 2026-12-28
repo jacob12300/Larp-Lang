@@ -40,7 +40,7 @@ static inline int64_t larp_div_i(int64_t a,int64_t b,int64_t lo){if(!b||(a==lo&&
 #[derive(Clone, Copy, Debug)]
 enum Col {
     Packed(u32, bool),
-    Slot,
+    Slot(u32, bool),
     F32,
     F64,
 }
@@ -51,7 +51,7 @@ fn col_kind(si: &ScalarInfo, tight: bool) -> Col {
     if si.bits.is_power_of_two() || tight {
         Col::Packed(si.bits, si.signed)
     } else {
-        Col::Slot
+        Col::Slot(si.bits, si.signed)
     }
 }
 fn soa_columns(ctx: &Ctx, elem: TypeId, tight: bool) -> Vec<Col> {
@@ -686,6 +686,32 @@ impl<'a> Emitter<'a> {
                     } else {
                         format!("({})(uint64_t){}", self.cty(to), e)
                     }
+                } else if !t.float
+                    && !t.ptr
+                    && t.wire.is_none()
+                    && t.bits < 64
+                    && !matches!(t.bits, 8 | 16 | 32 | 64)
+                {
+                    // Packed odd-width target: the storage type is
+                    // wider than the value width, so a plain C cast
+                    // leaves high bits set (e.g. `(as x u9)` could
+                    // hold 799). Mask / sign-extend to the true width
+                    // to match the native backends' truncation.
+                    let src64 = if f.float || !f.signed {
+                        format!("(uint64_t){}", e)
+                    } else {
+                        format!("(uint64_t)(int64_t){}", e)
+                    };
+                    if t.signed {
+                        format!("({})larp_sext({}, {})", self.cty(to), src64, t.bits)
+                    } else {
+                        format!(
+                            "({})({} & {}ull)",
+                            self.cty(to),
+                            src64,
+                            (1u64 << t.bits) - 1
+                        )
+                    }
                 } else if f.float {
                     format!("({}){}", self.cty(to), e)
                 } else if f.signed {
@@ -746,7 +772,30 @@ impl<'a> Emitter<'a> {
     fn col_ld_expr(&self, base_t: &str, col: Col, ci: usize, idx_t: &str) -> String {
         match col {
             Col::Packed(bits, signed) => {
+                if matches!(bits, 8 | 16 | 32 | 64) {
+                    // Byte-aligned column: elements never straddle a
+                    // word, so a direct typed access is exact.
+                    let ty = match (bits, signed) {
+                        (8, true) => "int8_t",
+                        (8, false) => "uint8_t",
+                        (16, true) => "int16_t",
+                        (16, false) => "uint16_t",
+                        (32, true) => "int32_t",
+                        (32, false) => "uint32_t",
+                        (64, true) => "int64_t",
+                        _ => "uint64_t",
+                    };
+                    return format!("(({ty}*){}.c{})[{}]", base_t, ci, idx_t);
+                }
                 let e = format!("larp_get_bits_w({}.c{}, (uint64_t){} * {}ull, {})", base_t, ci, idx_t, bits, bits);
+                if signed {
+                    format!("larp_sext({}, {})", e, bits)
+                } else {
+                    e
+                }
+            }
+            Col::Slot(bits, signed) => {
+                let e = format!("{}.c{}[{}]", base_t, ci, idx_t);
                 if signed {
                     format!("larp_sext({}, {})", e, bits)
                 } else {
@@ -915,6 +964,34 @@ impl<'a> Emitter<'a> {
                     self.line(&format!("larp_put_bits({}._b, {}ull, {}, (uint64_t){});", dst, bit_off, bits, tn(*val)));
                 }
             }
+            Op::ColLd { base, idx, len, col } => {
+                if let Some(l) = len {
+                    self.line(&format!("if ((uint64_t)t{} >= (uint64_t)t{}) larp_trap_bounds();", idx.0, l.0));
+                }
+                if let Some(r) = ins.res {
+                    let bty = self.val_ty(ir, *base);
+                    if let TypeInfo::Soa { elem, tight, .. } = self.ctx.types[bty.0 as usize].clone() {
+                        let cols = soa_columns(self.ctx, elem, tight);
+                        let e = self.col_ld_expr(&tn(*base), cols[*col as usize], *col as usize, &tn(*idx));
+                        self.line(&format!("t{} = ({} )({});", r.0, self.cty(self.val_ty(ir, r)), e));
+                    }
+                }
+            }
+            Op::ColSt { base, idx, len, col, val } => {
+                if let Some(l) = len {
+                    self.line(&format!("if ((uint64_t)t{} >= (uint64_t)t{}) larp_trap_bounds();", idx.0, l.0));
+                }
+                let bty = self.val_ty(ir, *base);
+                if let TypeInfo::Soa { elem, tight, .. } = self.ctx.types[bty.0 as usize].clone() {
+                    let cols = soa_columns(self.ctx, elem, tight);
+                    let fty = self.val_ty(ir, *val);
+                    let bits = match self.ctx.types[fty.0 as usize] {
+                        TypeInfo::Scalar(si) => si.bits,
+                        _ => 64,
+                    };
+                    self.col_st_lines(&tn(*base), *col as usize, cols[*col as usize], &tn(*idx), &tn(*val), bits);
+                }
+            }
             Op::IndexLd { base, idx, len } => {
                 if let Some(l) = len {
                     self.line(&format!("if ((uint64_t)t{} >= (uint64_t)t{}) larp_trap_bounds();", idx.0, l.0));
@@ -1065,7 +1142,7 @@ impl<'a> Emitter<'a> {
                                         self.line(&format!("uint64_t {} = (((uint64_t){} * {}ull) + 63ull) / 64ull;", w, lt, bits));
                                         self.line(&format!("{}.c{} = (uint64_t*)calloc({} ? {} : 1, sizeof(uint64_t));", dst, ci, w, w));
                                     }
-                                    Col::Slot => {
+                                    Col::Slot(..) => {
                                         self.line(&format!("{}.c{} = (uint64_t*)calloc((uint64_t){} ? (uint64_t){} : 1, sizeof(uint64_t));", dst, ci, lt, lt));
                                     }
                                     Col::F32 => {
@@ -1185,9 +1262,21 @@ impl<'a> Emitter<'a> {
     fn col_st_lines(&mut self, base_t: &str, ci: usize, col: Col, idx_t: &str, val_expr: &str, bits: u32) {
         match col {
             Col::Packed(b, _) => {
-                self.line(&format!("larp_put_bits_w({}.c{}, (uint64_t){} * {}ull, {}, (uint64_t)({}));", base_t, ci, idx_t, b, b, val_expr));
+                if matches!(b, 8 | 16 | 32 | 64) {
+                    // Byte-aligned column: elements never straddle a
+                    // word, so a direct typed store is exact.
+                    let ty = match b {
+                        8 => "uint8_t",
+                        16 => "uint16_t",
+                        32 => "uint32_t",
+                        _ => "uint64_t",
+                    };
+                    self.line(&format!("(({ty}*){}.c{})[{}] = ({ty})({});", base_t, ci, idx_t, val_expr));
+                } else {
+                    self.line(&format!("larp_put_bits_w({}.c{}, (uint64_t){} * {}ull, {}, (uint64_t)({}));", base_t, ci, idx_t, b, b, val_expr));
+                }
             }
-            Col::Slot => {
+            Col::Slot(..) => {
                 self.line(&format!("{}.c{}[{}] = (uint64_t)({}) & {};", base_t, ci, idx_t, val_expr, self.mask_of(bits)));
             }
             Col::F32 | Col::F64 => {

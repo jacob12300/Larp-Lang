@@ -78,6 +78,8 @@ fn fn_checksum(f: &IrFn) -> u64 {
             Op::BitLd { .. } => 14,
             Op::BitSt { .. } => 15,
             Op::IndexLd { .. } => 16,
+            Op::ColLd { .. } => 32,
+            Op::ColSt { .. } => 33,
             Op::IndexSt { .. } => 17,
             Op::MakeStruct { .. } => 18,
             Op::MakeSum { .. } => 19,
@@ -228,6 +230,21 @@ fn remap_op(op: &mut Op, map: &[ValId]) {
         Op::IndexLd { base, idx, len } => {
             *base = r(*base);
             *idx = r(*idx);
+            if let Some(l) = len {
+                *l = r(*l);
+            }
+        }
+        Op::ColLd { base, idx, len, .. } => {
+            *base = r(*base);
+            *idx = r(*idx);
+            if let Some(l) = len {
+                *l = r(*l);
+            }
+        }
+        Op::ColSt { base, idx, len, val, .. } => {
+            *base = r(*base);
+            *idx = r(*idx);
+            *val = r(*val);
             if let Some(l) = len {
                 *l = r(*l);
             }
@@ -643,6 +660,7 @@ enum KeyKind {
     ConstF(u64),
     ConstBool(bool),
     IndexLd(ValId, ValId, Option<ValId>),
+    ColLd(ValId, ValId, Option<ValId>, u32),
     RodataAddr(String, u64),
     RodataSlice(String, u64, u64),
 }
@@ -669,6 +687,7 @@ fn key_of(op: &Op, ty: TypeId) -> Option<GvnKey> {
         Op::ConstF(x) => KeyKind::ConstF(x.to_bits()),
         Op::ConstBool(x) => KeyKind::ConstBool(*x),
         Op::IndexLd { base, idx, len } => KeyKind::IndexLd(*base, *idx, *len),
+        Op::ColLd { base, idx, len, col } => KeyKind::ColLd(*base, *idx, *len, *col),
         Op::RodataAddr { name, byte_off } => KeyKind::RodataAddr(name.clone(), *byte_off),
         Op::RodataSlice { name, byte_off, len_elems } => KeyKind::RodataSlice(name.clone(), *byte_off, *len_elems),
         _ => return None,
@@ -721,7 +740,7 @@ fn gvn(ctx: &Ctx, f: &mut IrFn, dominfo: &Option<DomInfo>) {
                         Op::Store(s, _) => {
                             load_cache.remove(s);
                         }
-                        Op::IndexSt { .. } | Op::FieldSt { .. } | Op::BitSt { .. } => {
+                        Op::IndexSt { .. } | Op::ColSt { .. } | Op::FieldSt { .. } | Op::BitSt { .. } => {
                             // Stores through a pointer base may alias a
                             // Fixed/struct slot's storage (the base is
                             // often `Load(slot)` itself): forwarded slot
@@ -739,7 +758,7 @@ fn gvn(ctx: &Ctx, f: &mut IrFn, dominfo: &Option<DomInfo>) {
                     let Some(r) = ins.res else { continue };
                     if !is_pure_gvn(&ins.op) {
                         // Intra-block IndexLd CSE (bounds-trap-free loads only).
-                        if let Op::IndexLd { len: None, .. } = &ins.op {
+                        if matches!(&ins.op, Op::IndexLd { len: None, .. } | Op::ColLd { len: None, .. }) {
                             let key = key_of(&ins.op, f.vals[r.0 as usize]).unwrap();
                             if let Some(prev) = idx_cache.get(&key) {
                                 let prev = *prev;
@@ -786,12 +805,12 @@ fn gvn(ctx: &Ctx, f: &mut IrFn, dominfo: &Option<DomInfo>) {
         for ins in f.blocks[b].ops.iter_mut() {
             remap_op(&mut ins.op, &canon);
             let Some(r) = ins.res else {
-                if matches!(ins.op, Op::IndexSt { .. }) {
+                if matches!(ins.op, Op::IndexSt { .. } | Op::ColSt { .. }) {
                     idx_cache.clear();
                 }
                 continue;
             };
-            if let Op::IndexLd { len: None, .. } = &ins.op {
+            if matches!(&ins.op, Op::IndexLd { len: None, .. } | Op::ColLd { len: None, .. }) {
                 let key = key_of(&ins.op, f.vals[r.0 as usize]).unwrap();
                 if let Some(prev) = idx_cache.get(&key) {
                     let prev = *prev;
@@ -825,7 +844,7 @@ fn forward_stores(ctx: &Ctx, f: &mut IrFn) {
                         }
                     }
                 }
-                Op::Call { .. } | Op::Addr { .. } | Op::IndexSt { .. } | Op::FieldSt { .. } | Op::BitSt { .. } => last.clear(),
+                Op::Call { .. } | Op::Addr { .. } | Op::IndexSt { .. } | Op::ColSt { .. } | Op::FieldSt { .. } | Op::BitSt { .. } => last.clear(),
                 _ => {}
             }
         }
@@ -1111,6 +1130,21 @@ fn remap_op_inline(op: &mut Op, val_map: &[ValId], slot_map: &[u32]) {
             }
         }
         Op::IndexSt { base, idx, len, val } => {
+            *base = rv(*base);
+            *idx = rv(*idx);
+            *val = rv(*val);
+            if let Some(l) = len {
+                *l = rv(*l);
+            }
+        }
+        Op::ColLd { base, idx, len, .. } => {
+            *base = rv(*base);
+            *idx = rv(*idx);
+            if let Some(l) = len {
+                *l = rv(*l);
+            }
+        }
+        Op::ColSt { base, idx, len, val, .. } => {
             *base = rv(*base);
             *idx = rv(*idx);
             *val = rv(*val);
